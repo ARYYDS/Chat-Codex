@@ -79,3 +79,18 @@ desktop.ini
 .idea/
 *.suo
 *.user
+
+# 8. Browser Sandbox (browser-sandbox/) 运行态与构建产物
+browser-sandbox/node_modules/
+browser-sandbox/rust/sandbox-guard/target/
+browser-sandbox/chrome-profile/
+browser-sandbox/profiles/
+browser-sandbox/profiles.json
+browser-sandbox/artifacts/
+browser-sandbox/captures/
+browser-sandbox/*.ndjson
+browser-sandbox/*.ndjson.*
+browser-sandbox/*.har
+browser-sandbox/.env
+browser-sandbox/.env.*
+browser-sandbox/.cargo/

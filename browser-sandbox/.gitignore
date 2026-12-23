@@ -1,0 +1,15 @@
+node_modules/
+chrome-profile/
+profiles/
+profiles.json
+profiles.json.lock
+*.sandbox.lock
+artifacts/
+captures/
+*.ndjson
+*.ndjson.zst
+*.har
+*.log
+.env
+.env.*
+rust/sandbox-guard/target/

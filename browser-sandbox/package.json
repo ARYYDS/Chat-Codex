@@ -1,0 +1,21 @@
+{
+  "name": "browser-sandbox",
+  "private": true,
+  "type": "module",
+  "description": "Local isolated official stock Chrome CDP sandbox workspace (Bridge-Only) with Rust Win32 Job supervisor, zero-Runtime.enable CDP bridge, redacted network capture, and hardened local Browser MCP.",
+  "scripts": {
+    "chrome": "pwsh -NoProfile -File scripts/start-chrome.ps1 -Mode clean",
+    "chrome:debug": "pwsh -NoProfile -File scripts/start-chrome.ps1 -Mode debug",
+    "chrome:forensic": "pwsh -NoProfile -File scripts/start-chrome.ps1 -Mode forensic",
+    "status": "node src/status.mjs",
+    "mcp:debug": "npx -y chrome-devtools-mcp@1.17.0 --browserUrl=http://127.0.0.1:9333 --no-performance-crux --no-usage-statistics --workspace=. --redactNetworkHeaders --idleTimeout=30m",
+    "mcp:clean": "node src/mcp-clean-capture.mjs",
+    "guard:build": "cargo build --release --manifest-path rust/sandbox-guard/Cargo.toml",
+    "test:self": "node --test tests/g1_stealth.test.mjs tests/g2_security.test.mjs tests/g4_network.test.mjs tests/g5_cookies.test.mjs tests/g6_rust_guard.test.mjs tests/g7_perf_netlog.test.mjs",
+    "test:redblue": "node --test tests/g9_differential_idor.test.mjs tests/g10_appsec_audits.test.mjs tests/redteam/rt_suite.test.mjs",
+    "test:chaos": "node --test tests/g8_chaos.test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.58.2"
+  }
+}

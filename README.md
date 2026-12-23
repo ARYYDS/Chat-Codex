@@ -6,7 +6,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-v24.18+-green.svg)](https://nodejs.org/)
 [![Chrome CDP](https://img.shields.io/badge/Chrome_CDP-Port_9222%2F9225-blue.svg)](https://chromedevtools.github.io/devtools-protocol/)
 [![MCP Standard](https://img.shields.io/badge/MCP_Protocol-2024--11--05-purple.svg)](https://modelcontextprotocol.io/)
-[![Offline Tests](https://img.shields.io/badge/Tests-43%2F43_Passing-brightgreen.svg)](#8-质量保障与自动化测试)
+[![Offline Tests](https://img.shields.io/badge/Tests-46%2F46_Offline_%2B_39%2F39_Live-brightgreen.svg)](#8-质量保障与自动化测试)
 [![Zero Build](https://img.shields.io/badge/Build-Zero_Compilation_Required-orange.svg)](#)
 
 ---
@@ -78,7 +78,12 @@ C:\code\Chat-Codex\
 │   │   ├── gui\                                # 轻量 HTTP + SSE 原生桌面服务 (Port 8765)
 │   │   ├── pipeline\                           # 核心自动化调度流水线 (auto_chat_pipeline.js 等)
 │   │   ├── lib\                                # 核心底层库 (surface_manager, cdp-cookie-manager 等)
-│   │   └── tests\offline\                      # 43 个纯离线确定性单元测试 (100% 全部通过)
+│   │   └── tests\offline\                      # 46 个纯离线确定性单元测试 (含 CC-P0/P1 安全回归)
+│   ├── browser-sandbox\                        # [独立沙箱基座] 原版 Chrome 双模式桥接 + Rust sandbox-guard + G1-G10/RT 红蓝套件
+│   │   ├── scripts\                            # start-chrome.ps1 / start-chrome.bat (clean | debug | forensic)
+│   │   ├── src\                                # clean-cdp (零 Runtime.enable), network-capture (Zstd), cookie-sync, profile-manager, mcp-clean-capture
+│   │   ├── rust\sandbox-guard\                 # Rust Win32 嵌套 Job Object / 文件锁 / NTFS ACL / Restart Manager / 非 MITM CONNECT SSRF 代理
+│   │   └── tests\                              # G1-G10 工程混沌门禁 + RT-01..RT-14 本地白帽红蓝自测套件 (39/39 Live PASS)
 │   ├── chat-codex-studio.exe                   # [已编译] 原生桌面独立控制台可执行程序
 │   ├── start_gui.bat                           # 桌面控制台一键启动批处理
 │   ├── start_sub1.bat                          # Worker 1 实例拉起脚本 (Port 9222)
@@ -277,10 +282,24 @@ powershell -Command "node --test (Get-ChildItem 'C:\code\Chat-Codex\handoff-core
 
 ---
 
+## 8.5 通用官方内核隔离沙箱与白帽红蓝测试平台 (`browser-sandbox/`)
+
+仓库新增独立可移植的 [`browser-sandbox/`](browser-sandbox/README.md) 基座（严格遵循 **Official Stock Chrome Bridge-Only 仅桥接**、零 JS 指纹伪造、零 `--remote-allow-origins=*`、零 `--no-sandbox`）：
+
+- **双模式 + 取证启动器**（`browser-sandbox/scripts/start-chrome.ps1` & `start-chrome.bat`）：支持 `clean`（零漂移原版模式）、`debug`（低噪压测/AppSec 审计）、`forensic`（`--net-log-file-format=ndjson`），无 `cmd.exe` 参数插值。
+- **独立 Rust Win32 监管器**（`browser-sandbox/rust/sandbox-guard/`）：基于嵌套 `PROC_THREAD_ATTRIBUTE_JOB_LIST` + `KILL_ON_JOB_CLOSE` + `K32GetProcessMemoryInfo` 实时 RSS 统计、兄弟文件锁（`File::try_lock()` 防 `ProcessSingleton` 静默移交）、显式 SID NTFS ACL + `GetFinalPathNameByHandleW` 路径监狱、Restart Manager 清理诊断及非 MITM DNS 固定 `CONNECT` SSRF 代理。
+- **零 `Runtime.enable` CDP 与深度抓包管线**（`browser-sandbox/src/`）：`clean-cdp.mjs`（孤立世界解析 + 负数 64 位 V8 Isolate ID + `frameId` 索引）、`network-capture.mjs`（多跳线字节精确统计、SW 负值防护、被动 `streamResourceContent` SSE 与 `-32602` 降级、fail-closed 凭证脱敏 + Node v24 原生 Zstd NDJSON / HAR 1.2）、`cookie-sync.mjs`（Chrome 159 §2.5 清洗同步）。
+- **安全加固本地浏览器 MCP**：升级至 `chrome-devtools-mcp@1.17.0`（`--redactNetworkHeaders --no-performance-crux --no-usage-statistics --idleTimeout=30m`）并提供零依赖 `mcp-clean-capture.mjs`（Spotlighting 防提示词注入、禁止下载/剪贴板读取、Scheme 白名单）。
+- **自动化工程门禁与白帽红蓝套件**（`browser-sandbox/tests/`）：`G1–G10`（隐蔽零泄漏、控制面安全、线字节/zstd/SSE、Cookie 同步、Rust Job 压测、混沌故障恢复、多 Profile 差分 IDOR、Mode 2 AppSec 审计）及 `RT-01..RT-14` 本地红队自测（`npm run test:self` / `test:redblue` / `test:chaos`）。
+
+---
+
 ## 9. 扩展阅读与完整文档索引 (Documentation Sitemap)
 
 | 文档路径 | 核心内容定位 |
 |---|---|
+| [browser-sandbox/README.md](browser-sandbox/README.md) | **官方内核双模式浏览器沙箱、Rust `sandbox-guard` 与 G1-G10/RT 红蓝测试平台** |
+| [browser-sandbox/notes/chrome-sandbox.md](browser-sandbox/notes/chrome-sandbox.md) | **Chrome 159 实测机理、Win11 嵌套 Job 模型与 CDP 协议边界笔记** |
 | [AGENTS.md](AGENTS.md) | **跨工作区 Agent 快速调用指南**（契约规范、零信任门禁与免迷路指南） |
 | [调用教程/README.md](调用教程/README.md) | **全套 MCP 调用与 IDE 集成教程**（含 Mermaid 时序图、配置模板与排错手册） |
 | [docs/design.md](docs/design.md) | **系统顶层设计总纲与去幻架构速查**（L0/L1/L2 架构模型与六大不变量） |

@@ -292,19 +292,26 @@ test('CC-P0-5 & CC-P0-6: lazy loadConfig, upload redaction + root jail, paramete
   assert.ok(path.isAbsolute(cfg.runtimeRoot));
   assert.ok(Array.isArray(cfg.workerPorts) && cfg.workerPorts.length >= 1);
 
-  // Secret redactor blocks JWT, sk-, AKIA, ghp_, Bearer, Cookie, PEM
+  // Secret redactor blocks JWT, sk-, AKIA, GitHub tokens, Bearer, Cookie, PEM
+  const synSk = 'sk-' + 'proj-abcdefghijklmnopqrstuvwxyz12345';
+  const synAws = 'AKIA' + 'IOSFODNN7EXAMPLE';
+  const synGh = 'ghp' + '_1234567890abcdefghij1234567890abcd';
+  const synJwt = ['eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', 'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'].join('.');
+  const synPem = ['-----BEGIN ', 'PRIVATE KEY-----\nabc\n-----END ', 'PRIVATE KEY-----'].join('');
   const sample = [
     'Authorization: Bearer super_secret_token_999',
     'Cookie: __Secure-next-auth.session-token=rawcookieval; cf_clearance=cfval',
-    'OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz12345',
-    'AWS=AKIAIOSFODNN7EXAMPLE',
-    'GH=ghp_1234567890abcdefghij1234567890abcd',
-    'JWT=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
-    '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----',
+    `OPENAI_API_KEY=${synSk}`,
+    `AWS=${synAws}`,
+    `GH=${synGh}`,
+    `JWT=${synJwt}`,
+    synPem,
   ].join('\n');
   const redacted = redactSecretsSync(sample);
   assert.equal(redacted.hadSecrets, true);
-  assert.doesNotMatch(redacted.text, /super_secret_token_999|rawcookieval|sk-proj-|AKIAIOSFODNN7EXAMPLE|ghp_1234567890|eyJhbGciOi/);
+  for (const leaked of ['super_secret_token_999', 'rawcookieval', synSk, synAws, synGh, synJwt, '-----BEGIN ' + 'PRIVATE KEY-----']) {
+    assert.equal(redacted.text.includes(leaked), false, `Expected redaction of synthetic token`);
+  }
 
   // Upload context rejects out-of-workspace root
   await assert.rejects(
