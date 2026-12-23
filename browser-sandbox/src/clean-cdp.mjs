@@ -680,8 +680,14 @@ export class CleanCdpClient extends EventEmitter {
     const targetFrameId = frameId || (await this.getMainFrameId(resolvedSessionId, opts));
     const worldName = opts.worldName || "qv_isolated";
     const rec = this.#sessions.get(resolvedSessionId);
-    let executionContextId =
-      !opts.freshWorld && rec?.isolatedWorlds.get(`${targetFrameId}:${worldName}`);
+    // frameNavigated/frameDetached evict by frame id. A composite string key
+    // left the old document's context cached across same-tab navigations.
+    let worlds = rec?.isolatedWorlds.get(targetFrameId);
+    if (!worlds) {
+      worlds = new Map();
+      rec?.isolatedWorlds.set(targetFrameId, worlds);
+    }
+    let executionContextId = !opts.freshWorld && worlds.get(worldName);
 
     if (!executionContextId) {
       const world = await this.send(
@@ -690,7 +696,12 @@ export class CleanCdpClient extends EventEmitter {
         { sessionId: resolvedSessionId, timeoutMs: opts.timeoutMs }
       );
       executionContextId = world.executionContextId;
-      rec?.isolatedWorlds.set(`${targetFrameId}:${worldName}`, executionContextId);
+      if (rec && rec.isolatedWorlds.get(targetFrameId) !== worlds) {
+        throw new CdpError("Frame changed while creating isolated world", {
+          code: "CDP_FRAME_NAVIGATED", sessionId: resolvedSessionId,
+        });
+      }
+      worlds.set(worldName, executionContextId);
     }
 
     const res = await this.send(
