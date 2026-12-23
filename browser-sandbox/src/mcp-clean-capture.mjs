@@ -519,14 +519,15 @@ export function createMcpServer({
           traceConfig: { includedCategories: categories },
         });
 
-        const traceDone = client.waitForEvent("Tracing.tracingComplete", null, 20000);
         if (checkedNav) {
           await navigateChecked(client, tab.sessionId, checkedNav.url);
         }
         await sleep(Math.min(Math.max(100, Number(args.settleMs ?? 400)), 10000));
 
-        await client.send("Tracing.end", {});
-        const { params: traceEv } = await traceDone;
+        const [{ params: traceEv }] = await Promise.all([
+          client.waitForEvent("Tracing.tracingComplete", null, 20000),
+          client.send("Tracing.end", {}),
+        ]);
         const gzipChunks = [];
         if (traceEv.stream) {
           while (true) {
