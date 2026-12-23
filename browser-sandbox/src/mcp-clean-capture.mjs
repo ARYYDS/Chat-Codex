@@ -282,6 +282,20 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Subscribe before navigate so fast local loads cannot race the listener.
+// A CDP timeout, download or net error is not a completed navigation.
+export async function navigateChecked(client, sessionId, url, timeoutMs = 15000) {
+  const [load, navigation] = await Promise.all([
+    client.waitForEvent("Page.loadEventFired", (_p, sid) => sid === sessionId, timeoutMs),
+    client.send("Page.navigate", { url }, { sessionId, timeoutMs }).then((result) => {
+      if (result.errorText || result.isDownload) throw new Error("NAVIGATION_FAILED");
+      return result;
+    }),
+  ]);
+  if (!load || !navigation.frameId) throw new Error("NAVIGATION_INCOMPLETE");
+  return navigation;
+}
+
 export function createMcpServer({
   defaultCdpUrl = CDP_URL,
   captureRoot = path.join(SANDBOX_ROOT, "captures"),
@@ -347,11 +361,7 @@ export function createMcpServer({
         })
         .catch(() => {});
       const timeoutMs = Number(args.timeoutMs || 15000);
-      const loadWait = client
-        .waitForEvent("Page.loadEventFired", (_p, sid) => sid === tab.sessionId, timeoutMs)
-        .catch(() => null);
-      await client.send("Page.navigate", { url: checked.url }, { sessionId: tab.sessionId, timeoutMs });
-      await loadWait;
+      await navigateChecked(client, tab.sessionId, checked.url, timeoutMs);
       const waitMs = Math.min(Math.max(0, Number(args.waitMs ?? 300)), 10000);
       if (waitMs > 0) await sleep(waitMs);
 
@@ -511,9 +521,7 @@ export function createMcpServer({
 
         const traceDone = client.waitForEvent("Tracing.tracingComplete", null, 20000);
         if (checkedNav) {
-          const loadP = client.waitForEvent("Page.loadEventFired", (_p, sid) => sid === tab.sessionId, 15000).catch(() => null);
-          await client.send("Page.navigate", { url: checkedNav.url }, { sessionId: tab.sessionId });
-          await loadP;
+          await navigateChecked(client, tab.sessionId, checkedNav.url);
         }
         await sleep(Math.min(Math.max(100, Number(args.settleMs ?? 400)), 10000));
 
@@ -654,9 +662,7 @@ export function createMcpServer({
         client.on("Log.entryAdded", onLog);
         client.on("Network.requestWillBeSent", onReq);
 
-        const loadP = client.waitForEvent("Page.loadEventFired", (_p, s) => s === sid, 15000).catch(() => null);
-        await client.send("Page.navigate", { url: checked.url }, { sessionId: sid });
-        await loadP;
+        await navigateChecked(client, sid, checked.url);
         await sleep(Math.min(Math.max(200, Number(args.settleMs ?? 800)), 10000));
 
         client.off("Audits.issueAdded", onIssue);
