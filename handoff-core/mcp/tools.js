@@ -2,14 +2,32 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { loadConfig, resolveProjectInfo } = require('../lib/runtime-config');
 const { AsyncTaskHandleManager } = require('../lib/mcp-async-handle');
 const { createShadowWorktree } = require('../lib/git-shadow-sandbox');
-const { runWithHardTimeout } = require('../lib/process-tree-guard');
+const { runWithHardTimeout, parseSafeCommandString } = require('../lib/process-tree-guard');
 const { manageSurface } = require('../lib/surface_manager');
+const { isBlockedSecretFilename, redactSecretsSync, assertPathContainedInRoots } = require('../lib/secret-redactor');
 
 const globalTaskManager = new AsyncTaskHandleManager();
+
+function getAllowedWorkspaceRoots(config) {
+  const roots = [
+    config && config.codeRoot,
+    config && config.projectPath,
+    path.resolve(__dirname, '..'),
+    path.resolve(__dirname, '..', '..'),
+  ];
+  if (Array.isArray(config && config.allowedWorkspaceRoots)) {
+    roots.push(...config.allowedWorkspaceRoots);
+  }
+  if (process.env.HANDOFF_ALLOWED_ROOTS) {
+    roots.push(...process.env.HANDOFF_ALLOWED_ROOTS.split(path.delimiter).filter(Boolean));
+  }
+  return roots.filter(Boolean);
+}
 
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
@@ -183,18 +201,28 @@ async function handleDoctor(args, config) {
 }
 
 async function handleAdoptionVerify(args, config) {
-  const { resultMarkdown, projectRoot = config.codeRoot } = args;
+  const { resultMarkdown } = args;
+  const realProjectRoot = assertPathContainedInRoots(
+    args.projectRoot || config.codeRoot,
+    getAllowedWorkspaceRoots(config)
+  );
   const missingSections = REQUIRED_RESULT_SECTIONS.filter(s => !resultMarkdown.includes(s));
-  const hasSecret = SECRET_PATTERNS.some(p => p.test(resultMarkdown));
+  const hasSecret = SECRET_PATTERNS.some(p => p.test(resultMarkdown)) || redactSecretsSync(resultMarkdown).hadSecrets;
 
   // Extract file mentions e.g. `path/to/file`
   const fileMatches = resultMarkdown.match(/`([a-zA-Z0-9_\-./\\]+\.[a-zA-Z0-9]+)`/g) || [];
   const filesChecked = [];
+  const rootCmp = process.platform === 'win32' ? realProjectRoot.toLowerCase() : realProjectRoot;
 
   for (const raw of new Set(fileMatches)) {
     const clean = raw.replace(/`/g, '').trim();
     if (clean.includes('/') || clean.includes('\\')) {
-      const fullPath = path.resolve(projectRoot, clean);
+      const fullPath = path.resolve(realProjectRoot, clean);
+      const fullCmp = process.platform === 'win32' ? fullPath.toLowerCase() : fullPath;
+      if (!fullCmp.startsWith(rootCmp + path.sep) && fullCmp !== rootCmp) {
+        filesChecked.push({ file: clean, exists: false, status: 'rejected_path_traversal' });
+        continue;
+      }
       const exists = fs.existsSync(fullPath);
       filesChecked.push({ file: clean, exists, status: exists ? 'accepted' : 'rejected_missing_locally' });
     }
@@ -204,7 +232,7 @@ async function handleAdoptionVerify(args, config) {
   if (args.dryRunPatch && args.patchContent) {
     let shadow = null;
     try {
-      shadow = createShadowWorktree(projectRoot);
+      shadow = createShadowWorktree(realProjectRoot);
       const patchFile = path.join(shadow.shadowDir, `.patch-${Date.now()}.diff`);
       fs.writeFileSync(patchFile, args.patchContent, 'utf8');
 
@@ -212,6 +240,7 @@ async function handleAdoptionVerify(args, config) {
         cwd: shadow.shadowDir,
         encoding: 'utf8',
         windowsHide: true,
+        shell: false,
       });
 
       if (applyRes.status !== 0) {
@@ -225,13 +254,17 @@ async function handleAdoptionVerify(args, config) {
           cwd: shadow.shadowDir,
           encoding: 'utf8',
           windowsHide: true,
+          shell: false,
         });
 
         if (args.testCommand) {
-          const parts = args.testCommand.trim().split(/\s+/);
-          const cmd = parts[0];
-          const cmdArgs = parts.slice(1);
-          const testRes = await runWithHardTimeout(cmd, cmdArgs, { cwd: shadow.shadowDir, shell: true }, args.timeoutMs || 30000);
+          const parsedCmd = parseSafeCommandString(args.testCommand);
+          const testRes = await runWithHardTimeout(
+            parsedCmd.executable,
+            parsedCmd.argv,
+            { cwd: shadow.shadowDir, shell: false, allowAnyExecutable: parsedCmd.executable === process.execPath },
+            args.timeoutMs || 30000
+          );
           sandboxResult = {
             success: testRes.code === 0,
             stage: 'test_execution',
@@ -295,28 +328,56 @@ async function handleSessionManage(args, config) {
 }
 
 async function handleUploadContext(args, config) {
-  const root = path.resolve(args.projectRoot || config.codeRoot);
+  const root = assertPathContainedInRoots(
+    args.projectRoot || config.codeRoot,
+    getAllowedWorkspaceRoots(config)
+  );
+  const rootCmp = process.platform === 'win32' ? root.toLowerCase() : root;
   const maxBytes = args.maxFileBytes || 100000;
   const bundle = [];
+  const blockedFiles = [];
   let totalBytes = 0;
+  let totalRedactions = 0;
 
   function scan(dir, depth = 0) {
     if (depth > 5 || totalBytes > 1000000) return;
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const ent of entries) {
-      if (['.git', 'node_modules', '.runtime', 'Cache', 'Crashpad'].includes(ent.name)) continue;
+      if (['.git', 'node_modules', '.runtime', 'Cache', 'Crashpad', 'target'].includes(ent.name)) continue;
+      if (ent.isSymbolicLink()) continue;
       const full = path.join(dir, ent.name);
+      let realFull;
+      try {
+        realFull = fs.realpathSync(full);
+      } catch {
+        continue;
+      }
+      const realCmp = process.platform === 'win32' ? realFull.toLowerCase() : realFull;
+      if (!realCmp.startsWith(rootCmp + path.sep) && realCmp !== rootCmp) continue;
+
       if (ent.isDirectory()) {
-        scan(full, depth + 1);
+        scan(realFull, depth + 1);
       } else if (ent.isFile()) {
+        const rel = path.relative(root, realFull).replace(/\\/g, '/');
+        if (isBlockedSecretFilename(ent.name)) {
+          blockedFiles.push({ file: rel, reason: 'secret_filename_blocked' });
+          continue;
+        }
         const ext = path.extname(ent.name).toLowerCase();
-        if (['.js', '.mjs', '.ts', '.py', '.json', '.md', '.ps1', '.bat'].includes(ext)) {
-          const stat = fs.statSync(full);
+        if (['.js', '.mjs', '.ts', '.py', '.json', '.md', '.ps1', '.bat', '.rs', '.toml'].includes(ext)) {
+          const stat = fs.statSync(realFull);
           if (stat.size <= maxBytes) {
-            const content = fs.readFileSync(full, 'utf8');
-            const sanitized = SECRET_PATTERNS.some(p => p.test(content)) ? '[REDACTED DUE TO DETECTED SECRETS]' : content;
-            bundle.push({ file: path.relative(root, full).replace(/\\/g, '/'), bytes: stat.size, content: sanitized });
-            totalBytes += stat.size;
+            const rawContent = fs.readFileSync(realFull, 'utf8');
+            // Fail-closed synchronous secret redaction middleware
+            const redacted = redactSecretsSync(rawContent);
+            totalRedactions += redacted.redactions;
+            bundle.push({
+              file: rel,
+              bytes: Buffer.byteLength(redacted.text, 'utf8'),
+              redactions: redacted.redactions,
+              content: redacted.text,
+            });
+            totalBytes += Buffer.byteLength(redacted.text, 'utf8');
           }
         }
       }
@@ -324,11 +385,35 @@ async function handleUploadContext(args, config) {
   }
 
   scan(root);
+
+  const monofileLines = [`# Redacted Context Bundle (${path.basename(root)})`, ''];
+  for (const item of bundle) {
+    monofileLines.push(`## File: ${item.file}`, '```', item.content, '```', '');
+  }
+  const monofileContent = monofileLines.join('\n');
+
+  let bundlePath = null;
+  try {
+    const bundleDir = path.join(config.runsRoot, 'context_bundles');
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const targetFile = path.join(bundleDir, `context_${crypto.randomUUID()}.md`);
+    const tmpFile = `${targetFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, monofileContent, 'utf8');
+    fs.renameSync(tmpFile, targetFile);
+    bundlePath = targetFile;
+  } catch {}
+
   return {
     projectRoot: root,
     bundledFilesCount: bundle.length,
     totalBytes,
-    bundleSummary: bundle.map(b => ({ file: b.file, bytes: b.bytes })),
+    redactionsApplied: totalRedactions,
+    blockedFilesCount: blockedFiles.length,
+    blockedFiles,
+    bundlePath,
+    requiresHumanApproval: true,
+    bundleSummary: bundle.map(b => ({ file: b.file, bytes: b.bytes, redactions: b.redactions })),
+    redactedPreview: monofileContent.slice(0, 4000),
   };
 }
 
@@ -366,33 +451,36 @@ async function handleReason(args, config) {
   if (action === 'abort_task') {
     if (!args.taskId) throw new Error('taskId is required for abort_task action');
     const task = globalTaskManager.getTask(args.taskId);
-    if (task) {
-      task.status = 'ABORTED_BY_USER';
-      return { success: true, taskId: args.taskId, status: 'ABORTED_BY_USER' };
+    if (!task) {
+      return { success: false, status: 'NOT_FOUND', error: `Task ${args.taskId} not found` };
     }
-    return { success: false, error: `Task ${args.taskId} not found` };
+    return globalTaskManager.abortTask(args.taskId, args.reason || 'Aborted by user');
   }
 
   // Async mode: work mode or explicit asyncHandle (instant ticket <1ms, avoids stdio timeouts)
   if (args.asyncHandle || args.surface === 'work') {
     const isWork = args.surface === 'work';
+    const isExplicitChatAsync = Boolean(args.asyncHandle && args.surface === 'chat');
+    const shouldBackgroundDispatch = isWork || isExplicitChatAsync || Boolean(args.asyncHandle && args.autoDispatch === true);
+    const effectiveSurface = isWork ? 'work' : (args.surface || 'chat');
     const task = globalTaskManager.createTask(args.prompt || 'Reasoning task', {
       roomId: args.roomId || 'main',
-      surface: isWork ? 'work' : (args.surface || 'chat'),
+      surface: effectiveSurface,
       model: args.model || (isWork ? 'gpt-6-astra-wm' : 'latest'),
       reasoningEffort: args.reasoningEffort || 'high',
-      status: isWork ? 'ACCEPTED' : 'AWAITING_HUMAN_INPUT'
+      status: shouldBackgroundDispatch ? 'ACCEPTED' : 'AWAITING_HUMAN_INPUT'
     });
 
-    if (isWork) {
+    if (shouldBackgroundDispatch) {
       handleDoctor({ checkBrowser: true }, config).then(checks => {
-        const b = checks.browsers.find(x => x.status === 'online');
+        const b = checks.browsers.find(x => x.status === 'online' && x.port !== (config.masterPort || 9225))
+          || checks.browsers.find(x => x.status === 'online');
         if (b) {
           const pipelineScript = path.join(__dirname, '..', 'pipeline', 'auto_chat_pipeline.js');
           const childArgs = [
             pipelineScript,
             '--port', String(b.port),
-            '--surface', 'work',
+            '--surface', effectiveSurface,
             '--task-id', task.taskId,
             '--prompt', args.prompt || ''
           ];
@@ -405,8 +493,12 @@ async function handleReason(args, config) {
               detached: true,
               stdio: 'ignore',
               windowsHide: true,
+              shell: false,
               env: process.env
             });
+            if (child.pid) {
+              globalTaskManager.registerTaskChild(task.taskId, child.pid);
+            }
             child.unref();
           } catch {}
         }
@@ -417,7 +509,7 @@ async function handleReason(args, config) {
       resultType: 'task',
       status: task.status,
       taskId: task.taskId,
-      surface: isWork ? 'work' : (args.surface || 'chat'),
+      surface: effectiveSurface,
       estimatedWaitSec: isWork ? 120 : 25,
       message: isWork
         ? `Work mode task accepted (<500ms). Dispatched to background pipeline. Fetch final 7-section report via chatgpt_reason with action: "fetch_result" and taskId: "${task.taskId}".`

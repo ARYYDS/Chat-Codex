@@ -22,86 +22,221 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function extractConversationId(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl, 'https://chatgpt.com');
+    const parts = parsed.pathname.split('/c/');
+    if (parts.length < 2 || !parts[1]) return null;
+    const candidate = parts[1].split('/')[0].trim();
+    return /^[a-zA-Z0-9_-]+$/.test(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+async function callFunctionWithArgs(cdpClient, fnDeclaration, args = []) {
+  if (typeof cdpClient.callFunction === 'function') {
+    return cdpClient.callFunction(fnDeclaration, args);
+  }
+  if (typeof cdpClient.send === 'function') {
+    const evalObj = await cdpClient.send('Runtime.evaluate', {
+      expression: 'globalThis',
+      returnByValue: false,
+    });
+    const objectId = evalObj && evalObj.result ? evalObj.result.objectId : undefined;
+    const callParams = {
+      functionDeclaration: typeof fnDeclaration === 'function' ? fnDeclaration.toString() : fnDeclaration,
+      arguments: args.map((value) => ({ value })),
+      returnByValue: true,
+      awaitPromise: true,
+    };
+    if (objectId) {
+      callParams.objectId = objectId;
+    } else {
+      callParams.executionContextId = 1;
+    }
+    try {
+      const res = await cdpClient.send('Runtime.callFunctionOn', callParams);
+      if (res && res.result && res.result.value !== undefined) return res.result.value;
+      return res;
+    } finally {
+      if (objectId) {
+        await cdpClient.send('Runtime.releaseObject', { objectId }).catch(() => {});
+      }
+    }
+  }
+  throw new Error('cdpClient must implement callFunction or send for parameterized Runtime.callFunctionOn');
+}
+
 class CdpClient {
-  constructor(url) {
+  constructor(url, options = {}) {
     this.url = url;
     this.id = 1;
     this.callbacks = new Map();
+    this.defaultTimeoutMs = options.timeoutMs || 15000;
+    this.connectTimeoutMs = options.connectTimeoutMs || 10000;
+  }
+  _rejectPending(reason, filterSessionId = undefined) {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    for (const [id, entry] of this.callbacks.entries()) {
+      if (filterSessionId !== undefined && entry.sessionId !== filterSessionId) continue;
+      clearTimeout(entry.timer);
+      this.callbacks.delete(id);
+      entry.reject(err);
+    }
   }
   async connect() {
     if (this.ws) {
       try { this.ws.close(); } catch (_) {}
     }
-    this.callbacks.clear();
+    this._rejectPending('Reconnecting CDP client');
     this.ws = new WebSocket(this.url);
     await new Promise((resolve, reject) => {
-      this.ws.onopen = resolve;
-      this.ws.onerror = reject;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { this.ws.close(); } catch (_) {}
+        reject(new Error(`CDP WebSocket connect timeout (${this.connectTimeoutMs}ms)`));
+      }, this.connectTimeoutMs);
+
+      this.ws.onopen = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      this.ws.onerror = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error('CDP WebSocket connection error'));
+      };
     });
+
+    this.ws.onclose = () => {
+      this._rejectPending('CDP WebSocket closed');
+    };
+    this.ws.onerror = () => {
+      this._rejectPending('CDP WebSocket error');
+    };
     this.ws.onmessage = (event) => {
-      const msg = JSON.parse(event.data);
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (msg.method === 'Target.detachedFromTarget' && msg.params && msg.params.sessionId) {
+        this._rejectPending(`Target detached (${msg.params.sessionId})`, msg.params.sessionId);
+        return;
+      }
+      if (msg.method === 'Inspector.targetCrashed' || msg.method === 'Target.targetCrashed') {
+        this._rejectPending('Target crashed', msg.sessionId);
+        return;
+      }
       if (msg.id && this.callbacks.has(msg.id)) {
-        const { resolve, reject } = this.callbacks.get(msg.id);
+        const entry = this.callbacks.get(msg.id);
+        clearTimeout(entry.timer);
         this.callbacks.delete(msg.id);
-        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-        else if (msg.result && msg.result.exceptionDetails) {
-          reject(new Error(msg.result.exceptionDetails.exception?.description || 'Evaluation exception'));
+        if (msg.error) {
+          const err = new Error(msg.error.message || JSON.stringify(msg.error));
+          err.cdpCode = msg.error.code;
+          entry.reject(err);
+        } else if (msg.result && msg.result.exceptionDetails) {
+          entry.reject(new Error(msg.result.exceptionDetails.exception?.description || 'Evaluation exception'));
+        } else if (msg.result && msg.result.result !== undefined && msg.result.result.value !== undefined) {
+          entry.resolve(msg.result.result.value);
+        } else if (msg.result && msg.result.value !== undefined) {
+          entry.resolve(msg.result.value);
         } else {
-          if (msg.result && msg.result.result !== undefined && msg.result.result.value !== undefined) {
-            resolve(msg.result.result.value);
-          } else if (msg.result && msg.result.value !== undefined) {
-            resolve(msg.result.value);
-          } else {
-            resolve(msg.result);
-          }
+          entry.resolve(msg.result);
         }
       }
     };
   }
-  send(method, params = {}, sessionId = undefined) {
+  send(method, params = {}, sessionId = undefined, timeoutMs = this.defaultTimeoutMs) {
     return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== 1) {
+        return reject(new Error(`CDP WebSocket not open for ${method}`));
+      }
       const id = this.id++;
-      this.callbacks.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.callbacks.has(id)) {
+          this.callbacks.delete(id);
+          reject(new Error(`CDP command timeout (${timeoutMs}ms): ${method}`));
+        }
+      }, timeoutMs);
+      this.callbacks.set(id, { resolve, reject, timer, sessionId });
       const payload = { id, method, params };
       if (sessionId) payload.sessionId = sessionId;
-      this.ws.send(JSON.stringify(payload));
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (err) {
+        clearTimeout(timer);
+        this.callbacks.delete(id);
+        reject(err);
+      }
     });
   }
-  eval(expression, sessionId = undefined) {
-    return new Promise((resolve, reject) => {
-      const id = this.id++;
-      this.callbacks.set(id, { resolve, reject });
-      const payload = {
-        id,
-        method: 'Runtime.evaluate',
-        params: { expression, returnByValue: true, awaitPromise: true }
-      };
-      if (sessionId) payload.sessionId = sessionId;
-      this.ws.send(JSON.stringify(payload));
-    });
+  eval(expression, sessionId = undefined, timeoutMs = this.defaultTimeoutMs) {
+    return this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId, timeoutMs);
+  }
+  async callFunction(fnDeclaration, args = [], sessionId = undefined, timeoutMs = this.defaultTimeoutMs) {
+    const evalObj = await this.send('Runtime.evaluate', { expression: 'globalThis', returnByValue: false }, sessionId, timeoutMs);
+    const objectId = evalObj && evalObj.result ? evalObj.result.objectId : undefined;
+    const callParams = {
+      functionDeclaration: typeof fnDeclaration === 'function' ? fnDeclaration.toString() : fnDeclaration,
+      arguments: args.map((value) => ({ value })),
+      returnByValue: true,
+      awaitPromise: true,
+    };
+    if (objectId) callParams.objectId = objectId;
+    try {
+      return await this.send('Runtime.callFunctionOn', callParams, sessionId, timeoutMs);
+    } finally {
+      if (objectId) {
+        await this.send('Runtime.releaseObject', { objectId }, sessionId, 2000).catch(() => {});
+      }
+    }
   }
   close() {
-    if (this.ws) this.ws.close();
+    this._rejectPending('CDP client closed');
+    if (this.ws) {
+      try { this.ws.close(); } catch (_) {}
+      this.ws = null;
+    }
   }
 }
 
 class FlatSessionClient {
-  constructor(browserClient, sessionId, targetId) {
+  constructor(browserClient, sessionId, targetId, options = {}) {
     this.browserClient = browserClient;
     this.sessionId = sessionId;
     this.targetId = targetId;
+    this.ownsBrowserClient = options.ownsBrowserClient !== false;
   }
-  send(method, params = {}) {
-    return this.browserClient.send(method, params, this.sessionId);
+  send(method, params = {}, timeoutMs) {
+    return this.browserClient.send(method, params, this.sessionId, timeoutMs);
   }
-  eval(expression) {
-    return this.browserClient.eval(expression, this.sessionId);
+  eval(expression, timeoutMs) {
+    return this.browserClient.eval(expression, this.sessionId, timeoutMs);
+  }
+  callFunction(fnDeclaration, args = [], timeoutMs) {
+    return this.browserClient.callFunction(fnDeclaration, args, this.sessionId, timeoutMs);
   }
   async detach() {
     return this.browserClient.send('Target.detachFromTarget', { sessionId: this.sessionId }).catch(() => {});
   }
-  close() {
-    return this.detach();
+  async close() {
+    try {
+      await this.detach();
+    } finally {
+      if (this.ownsBrowserClient && this.browserClient) {
+        this.browserClient.close();
+      }
+    }
   }
 }
 
@@ -123,13 +258,17 @@ async function attachFlatSession(portOrBrowserWsUrl, targetId) {
 
   const browserClient = new CdpClient(wsUrl);
   await browserClient.connect();
-
-  const attachRes = await browserClient.send('Target.attachToTarget', {
-    targetId,
-    flatten: true
-  });
-  const sessionId = attachRes && attachRes.sessionId ? attachRes.sessionId : (attachRes ? attachRes.value : null);
-  return new FlatSessionClient(browserClient, sessionId, targetId);
+  try {
+    const attachRes = await browserClient.send('Target.attachToTarget', {
+      targetId,
+      flatten: true
+    });
+    const sessionId = attachRes && attachRes.sessionId ? attachRes.sessionId : (attachRes ? attachRes.value : null);
+    return new FlatSessionClient(browserClient, sessionId, targetId, { ownsBrowserClient: true });
+  } catch (err) {
+    browserClient.close();
+    throw err;
+  }
 }
 
 async function getChatGPTTab(port = 9222) {
@@ -429,13 +568,18 @@ async function setModelAndEffort(cdpClient, options = {}) {
   if (!opened) throw new Error('Could not open composer pill menu');
 
   if (model) {
-    const targetModelLower = model.toLowerCase();
+    const targetModelLower = String(model).toLowerCase();
     if (currentSurface === 'work') {
-      await cdpClient.eval(`(() => {
-        const radios = Array.from(document.querySelectorAll('[role="menuitemradio"]'));
-        const target = radios.find(r => r.innerText.toLowerCase().includes('${targetModelLower}'));
-        if (target) target.click();
-      })()`);
+      await callFunctionWithArgs(
+        cdpClient,
+        function selectWorkModel(modelNeedle) {
+          const radios = Array.from(document.querySelectorAll('[role="menuitemradio"]'));
+          const target = radios.find(r => (r.innerText || '').toLowerCase().includes(modelNeedle));
+          if (target) target.click();
+          return Boolean(target);
+        },
+        [targetModelLower]
+      );
       await sleep(350);
       await openComposerPill(cdpClient);
     } else {
@@ -448,12 +592,17 @@ async function setModelAndEffort(cdpClient, options = {}) {
       })()`);
       await sleep(300);
 
-      await cdpClient.eval(`(() => {
-        const adv = document.querySelector('[data-testid="composer-model-picker-slider-advanced-view"]');
-        const radios = Array.from((adv || document).querySelectorAll('[role="menuitemradio"]'));
-        const target = radios.find(r => r.innerText.toLowerCase().includes('${targetModelLower}'));
-        if (target) target.click();
-      })()`);
+      await callFunctionWithArgs(
+        cdpClient,
+        function selectChatModel(modelNeedle) {
+          const adv = document.querySelector('[data-testid="composer-model-picker-slider-advanced-view"]');
+          const radios = Array.from((adv || document).querySelectorAll('[role="menuitemradio"]'));
+          const target = radios.find(r => (r.innerText || '').toLowerCase().includes(modelNeedle));
+          if (target) target.click();
+          return Boolean(target);
+        },
+        [targetModelLower]
+      );
       await sleep(350);
       await openComposerPill(cdpClient);
     }
@@ -734,7 +883,7 @@ async function checkTurnConvergence(client, options = {}) {
   let fullBackendText = '';
   let lastMessageId = null;
 
-  const targetConvId = convId || (domStatus.currentUrl && domStatus.currentUrl.includes('/c/') ? domStatus.currentUrl.split('/c/')[1] : null);
+  const targetConvId = convId || extractConversationId(domStatus.currentUrl);
 
   if (targetConvId) {
     const backendStatus = await client.eval(`(async () => {
@@ -1004,30 +1153,74 @@ async function forceStopAndSteer(client, steerPrompt, options = {}) {
     }
   }
 
-  // 注入并发送纠偏提示词
-  const escaped = JSON.stringify(steerPrompt);
-  const sendRes = await client.eval(`(async () => {
-    const el = document.querySelector('#prompt-textarea');
-    if (!el) return { success: false, error: 'no textarea' };
-    el.focus();
-    const raw = ${escaped};
-    const paragraphs = raw.split('\\n').map(line => {
-      const escapedLine = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      return '<p>' + (escapedLine || '<br>') + '</p>';
-    }).join('');
-    el.innerHTML = paragraphs;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+  // 注入并发送纠偏提示词 (使用 CDP Input.insertText + Input.dispatchKeyEvent，严禁 innerHTML 注入)
+  let sendRes;
+  if (typeof client.send === 'function') {
+    const focused = await client.eval(`(() => {
+      const el = document.querySelector('#prompt-textarea');
+      if (!el) return { success: false, error: 'no textarea' };
+      el.focus();
+      const sel = window.getSelection && window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        sel.deleteFromDocument();
+      }
+      return { success: true };
+    })()`);
+    if (!focused || !focused.success) {
+      return {
+        success: false,
+        interrupted,
+        action: interrupted ? 'interrupted_and_steered' : 'appended_directly',
+        promptLength: steerPrompt.length,
+        error: focused?.error || 'no textarea',
+      };
+    }
 
-    for (let a = 0; a < 20; a++) {
-      await new Promise(r => setTimeout(r, 200));
-      const btn = document.querySelector('${SEND_BUTTON_SELECTORS}');
-      if (btn && !btn.disabled) {
-        btn.click();
-        return { success: true };
+    const lines = String(steerPrompt).split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].length > 0) {
+        await client.send('Input.insertText', { text: lines[i] });
+      }
+      if (i < lines.length - 1) {
+        await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 8 });
+        await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 8 });
       }
     }
-    return { success: false, error: 'send button disabled after steer injection' };
-  })()`);
+
+    sendRes = await client.eval(`(async () => {
+      for (let a = 0; a < 20; a++) {
+        await new Promise(r => setTimeout(r, 200));
+        const btn = document.querySelector('${SEND_BUTTON_SELECTORS}');
+        if (btn && !btn.disabled) {
+          btn.click();
+          return { success: true };
+        }
+      }
+      return { success: false, error: 'send button disabled after steer injection' };
+    })()`);
+  } else {
+    const escaped = JSON.stringify(steerPrompt);
+    sendRes = await client.eval(`(async () => {
+      const el = document.querySelector('#prompt-textarea');
+      if (!el) return { success: false, error: 'no textarea' };
+      el.focus();
+      el.textContent = ${escaped};
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      for (let a = 0; a < 20; a++) {
+        await new Promise(r => setTimeout(r, 200));
+        const btn = document.querySelector('${SEND_BUTTON_SELECTORS}');
+        if (btn && !btn.disabled) {
+          btn.click();
+          return { success: true };
+        }
+      }
+      return { success: false, error: 'send button disabled after steer injection' };
+    })()`);
+  }
 
   return {
     success: !!sendRes?.success,
@@ -1124,6 +1317,8 @@ module.exports = {
   CdpClient,
   FlatSessionClient,
   attachFlatSession,
+  extractConversationId,
+  callFunctionWithArgs,
   getChatGPTTab,
   detectSurface,
   ensureMode,

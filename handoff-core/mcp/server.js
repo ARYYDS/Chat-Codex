@@ -26,7 +26,20 @@ function printHelp() {
 }
 
 async function handleRequest(msg) {
+  if (!msg || typeof msg !== 'object') {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid Request' },
+    };
+  }
+
   const { id, method, params } = msg;
+
+  // JSON-RPC 2.0 notifications omit `id` — MUST NOT send any response (nor -32601)
+  if (!Object.prototype.hasOwnProperty.call(msg, 'id') || id === undefined) {
+    return null;
+  }
 
   if (method === 'initialize') {
     return {
@@ -150,14 +163,26 @@ function startServer() {
   rl.on('line', async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
+
+    let msg;
     try {
-      const msg = JSON.parse(trimmed);
+      msg = JSON.parse(trimmed);
+    } catch (e) {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${e.message}` } })}\n`);
+      return;
+    }
+
+    try {
       const res = await handleRequest(msg);
       if (res) {
         process.stdout.write(`${JSON.stringify(res)}\n`);
       }
     } catch (e) {
-      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' } })}\n`);
+      if (msg && Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined) {
+        process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `Internal error: ${e.message}` } })}\n`);
+      } else {
+        process.stderr.write(`[MCP Server] Notification handler error: ${e.message}\n`);
+      }
     }
   });
 }

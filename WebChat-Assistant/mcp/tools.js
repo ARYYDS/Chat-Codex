@@ -1,5 +1,8 @@
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const { loadConfig } = require('../lib/runtime-config');
+const { isBlockedSecretFilename, redactSecretsSync, assertPathContainedInRoots } = require('../lib/secret-redactor');
 const { checkMasterSessionStatus, dumpCookiesFromBrowserTarget } = require('../lib/cdp-cookie-manager');
 const { createTask, getTask, updateTask, completeTask, failTask } = require('../lib/mcp-async-handle');
 const { generateTokenBill, appendTokenLedger, estimateTextTokens } = require('../lib/token-counter');
@@ -247,29 +250,30 @@ async function handleReasonTool(args) {
         };
     } else {
         // Chat mode: direct synchronous execution
-        const directTaskId = 'chat_' + Date.now();
+        const directTaskId = `task_${crypto.randomUUID()}`;
         return await executeTaskDirectly(directTaskId, { title, prompt, surface, effort, project, uploadFiles });
     }
 }
 
 async function executeTaskInBackground(taskId, { title, prompt, surface, effort, project, uploadFiles = [] }) {
-    updateTask(taskId, { 'progress.stage': 'DISPATCHED' });
+    updateTask(taskId, { progress: { stage: 'DISPATCHED' } });
 
     // Acquire slot from limiter
     await limiter.acquireAsync(taskId, surface);
     limiter.setTaskState(taskId, 'RUNNING');
 
-    let browserWs = null;
+    let browser = null;
     let client = null;
     let targetId = null;
 
     try {
-        const workerPort = 9222;
-        browserWs = await getBrowserWsUrl(workerPort);
-        const browser = new CdpClient(browserWs);
+        const cfg = loadConfig();
+        const workerPort = (Array.isArray(cfg.workerPorts) && cfg.workerPorts[0]) || 9222;
+        const browserWs = await getBrowserWsUrl(workerPort);
+        browser = new CdpClient(browserWs);
         await browser.connect();
 
-        updateTask(taskId, { 'progress.stage': 'CREATING_TAB' });
+        updateTask(taskId, { progress: { stage: 'CREATING_TAB' } });
         const createRes = await browser.send('Target.createTarget', { url: 'https://chatgpt.com/' });
         targetId = createRes.targetId;
 
@@ -279,7 +283,7 @@ async function executeTaskInBackground(taskId, { title, prompt, surface, effort,
         activeClients.set(taskId, client);
         try { await client.send('Page.bringToFront'); } catch (_) {}
 
-        updateTask(taskId, { 'progress.stage': 'COMPOSING' });
+        updateTask(taskId, { progress: { stage: 'COMPOSING' } });
         // Wait for page ready
         let isReady = false;
         for (let i = 0; i < 30; i++) {
@@ -297,7 +301,7 @@ async function executeTaskInBackground(taskId, { title, prompt, surface, effort,
 
         // Physical file upload via CDP (Plan B)
         if (uploadFiles && uploadFiles.length > 0) {
-            updateTask(taskId, { 'progress.stage': 'UPLOADING_FILES' });
+            updateTask(taskId, { progress: { stage: 'UPLOADING_FILES' } });
             for (const file of uploadFiles) {
                 await uploadFileViaCdp(client, file);
             }
@@ -305,7 +309,7 @@ async function executeTaskInBackground(taskId, { title, prompt, surface, effort,
 
         // Inject Prompt & Send (strictly enforcing surface mode)
         await focusAndInjectPrompt(client, prompt, surface);
-        updateTask(taskId, { 'progress.stage': 'THINKING' });
+        updateTask(taskId, { progress: { stage: 'THINKING' } });
 
         // Poll for completion with watchdog
         const startTime = Date.now();
@@ -321,9 +325,11 @@ async function executeTaskInBackground(taskId, { title, prompt, surface, effort,
 
             const elapsedSec = Math.floor((Date.now() - startTime) / 1000);
             updateTask(taskId, {
-                'progress.stage': conv.isStalled ? 'STALLED_CONVERGING' : 'STREAMING',
-                'progress.chars': conv.textLength,
-                'progress.elapsedSec': elapsedSec
+                progress: {
+                    stage: conv.isStalled ? 'STALLED_CONVERGING' : 'STREAMING',
+                    chars: conv.textLength,
+                    elapsedSec
+                }
             });
 
             if (conv.isSettled) {
@@ -365,16 +371,19 @@ async function executeTaskInBackground(taskId, { title, prompt, surface, effort,
 
         limiter.setTaskState(taskId, 'PERSISTING');
         completeTask(taskId, resultData);
-
-        // Clean up tab
-        try {
-            await browser.send('Target.closeTarget', { targetId });
-        } catch (_) {}
     } catch (err) {
         failTask(taskId, err.message);
     } finally {
         activeClients.delete(taskId);
-        if (client) client.close();
+        if (browser && targetId) {
+            try { await browser.send('Target.closeTarget', { targetId }); } catch (_) {}
+        }
+        if (client) {
+            try { client.close(); } catch (_) {}
+        }
+        if (browser) {
+            try { browser.close(); } catch (_) {}
+        }
         limiter.releaseSlot(taskId);
     }
 }
@@ -383,17 +392,21 @@ async function executeTaskDirectly(taskId, { title, prompt, surface, effort, pro
     await limiter.acquireAsync(taskId, 'chat');
     limiter.setTaskState(taskId, 'RUNNING');
     const startTime = Date.now();
+    let browser = null;
+    let client = null;
+    let targetId = null;
 
     try {
-        const workerPort = 9222;
+        const cfg = loadConfig();
+        const workerPort = (Array.isArray(cfg.workerPorts) && cfg.workerPorts[0]) || 9222;
         const browserWs = await getBrowserWsUrl(workerPort);
-        const browser = new CdpClient(browserWs);
+        browser = new CdpClient(browserWs);
         await browser.connect();
 
         const createRes = await browser.send('Target.createTarget', { url: 'https://chatgpt.com/' });
-        const targetId = createRes.targetId;
+        targetId = createRes.targetId;
 
-        const client = new CdpClient(`ws://127.0.0.1:${workerPort}/devtools/page/${targetId}`);
+        client = new CdpClient(`ws://127.0.0.1:${workerPort}/devtools/page/${targetId}`);
         await client.connect();
         activeClients.set(taskId, client);
         try { await client.send('Page.bringToFront'); } catch (_) {}
@@ -458,8 +471,15 @@ async function executeTaskDirectly(taskId, { title, prompt, surface, effort, pro
                 durationSec: thinkSeconds
             };
         } finally {
-            try { await browser.send('Target.closeTarget', { targetId }); } catch (_) {}
-            client.close();
+            if (browser && targetId) {
+                try { await browser.send('Target.closeTarget', { targetId }); } catch (_) {}
+            }
+            if (client) {
+                try { client.close(); } catch (_) {}
+            }
+            if (browser) {
+                try { browser.close(); } catch (_) {}
+            }
             activeClients.delete(taskId);
         }
     } finally {
@@ -530,24 +550,41 @@ async function handleDoctorTool() {
 }
 
 async function handleUploadContextTool(args) {
-    const targetDir = path.resolve(args.directory);
-    if (!fs.existsSync(targetDir)) throw new Error(`Directory does not exist: ${targetDir}`);
+    const allowedRoots = [
+        path.resolve(__dirname, '..'),
+        path.resolve(__dirname, '..', '..'),
+        process.cwd(),
+        ...(process.env.WEBCHAT_ALLOWED_ROOTS ? process.env.WEBCHAT_ALLOWED_ROOTS.split(path.delimiter).filter(Boolean) : [])
+    ];
+    const targetDir = assertPathContainedInRoots(args.directory, allowedRoots);
+    const rootCmp = process.platform === 'win32' ? targetDir.toLowerCase() : targetDir;
 
     const maxFiles = args.maxFiles || 50;
     const files = [];
+    const blockedFiles = [];
 
     function scan(d) {
         if (files.length >= maxFiles) return;
         const entries = fs.readdirSync(d, { withFileTypes: true });
         for (const e of entries) {
             if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === 'target') continue;
+            if (e.isSymbolicLink()) continue;
             const full = path.join(d, e.name);
+            let realFull;
+            try { realFull = fs.realpathSync(full); } catch { continue; }
+            const realCmp = process.platform === 'win32' ? realFull.toLowerCase() : realFull;
+            if (!realCmp.startsWith(rootCmp + path.sep) && realCmp !== rootCmp) continue;
+
             if (e.isDirectory()) {
-                scan(full);
+                scan(realFull);
             } else if (e.isFile()) {
+                if (isBlockedSecretFilename(e.name)) {
+                    blockedFiles.push(path.relative(targetDir, realFull).replace(/\\/g, '/'));
+                    continue;
+                }
                 const ext = path.extname(e.name).toLowerCase();
                 if (['.js', '.json', '.md', '.rs', '.html', '.css', '.bat', '.ps1'].includes(ext)) {
-                    files.push(full);
+                    files.push(realFull);
                     if (files.length >= maxFiles) break;
                 }
             }
@@ -556,17 +593,32 @@ async function handleUploadContextTool(args) {
     scan(targetDir);
 
     let combined = `# Context Packet for ${path.basename(targetDir)}\n\n`;
+    let totalRedactions = 0;
     files.forEach(f => {
-        const rel = path.relative(targetDir, f);
-        try {
-            const code = fs.readFileSync(f, 'utf-8');
-            combined += `## File: ${rel}\n\`\`\`\n${code}\n\`\`\`\n\n`;
-        } catch (_) {}
+        const rel = path.relative(targetDir, f).replace(/\\/g, '/');
+        const code = fs.readFileSync(f, 'utf-8');
+        const redacted = redactSecretsSync(code);
+        totalRedactions += redacted.redactions;
+        combined += `## File: ${rel}\n\`\`\`\n${redacted.text}\n\`\`\`\n\n`;
     });
+
+    let bundlePath = null;
+    try {
+        const bundleDir = path.join(loadConfig().runsRoot, 'context_bundles');
+        fs.mkdirSync(bundleDir, { recursive: true });
+        const out = path.join(bundleDir, `context_${crypto.randomUUID()}.md`);
+        fs.writeFileSync(out, combined, 'utf-8');
+        bundlePath = out;
+    } catch (_) {}
 
     return {
         totalFiles: files.length,
         totalChars: combined.length,
+        redactionsApplied: totalRedactions,
+        blockedFilesCount: blockedFiles.length,
+        blockedFiles,
+        bundlePath,
+        requiresHumanApproval: true,
         contextPacket: combined.slice(0, 30000)
     };
 }

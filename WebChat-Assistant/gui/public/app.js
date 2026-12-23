@@ -2,8 +2,21 @@ const activeOdo = new Odometer('active-tasks');
 const completedOdo = new Odometer('completed-tasks');
 const tokensOdo = new Odometer('total-tokens');
 
+function getGuiAuthToken() {
+    const meta = document.querySelector('meta[name="chat-codex-token"]');
+    return meta ? meta.getAttribute('content') : '';
+}
+
+function getAuthHeaders(extra = {}) {
+    const token = getGuiAuthToken();
+    const headers = { ...extra };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    return headers;
+}
+
 function initEvents() {
-    const sse = new EventSource('/api/events');
+    const token = getGuiAuthToken();
+    const sse = new EventSource(token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events');
 
     sse.addEventListener('telemetry', (e) => {
         try {
@@ -25,9 +38,9 @@ function initEvents() {
 async function pollStatus() {
     try {
         const [statusRes, tasksRes, telemetryRes] = await Promise.all([
-            fetch('/api/status').then(r => r.json()),
-            fetch('/api/tasks').then(r => r.json()),
-            fetch('/api/telemetry').then(r => r.json())
+            fetch('/api/status', { headers: getAuthHeaders() }).then(r => r.json()),
+            fetch('/api/tasks', { headers: getAuthHeaders() }).then(r => r.json()),
+            fetch('/api/telemetry', { headers: getAuthHeaders() }).then(r => r.json())
         ]);
 
         updateStatusBadges(statusRes);
@@ -101,7 +114,7 @@ function renderTasksTable(tasks) {
 async function stopTask(taskId) {
     if (!confirm(`确定强制停止任务 ${taskId} 吗？`)) return;
     try {
-        const res = await fetch(`/api/tasks/${taskId}/stop`, { method: 'POST' }).then(r => r.json());
+        const res = await fetch(`/api/tasks/${taskId}/stop`, { method: 'POST', headers: getAuthHeaders() }).then(r => r.json());
         alert(`已发送强制停止信号！(物理按钮点击: ${res.physicalStopClicked ? '成功' : '已在后台标记中断'})`);
         pollStatus();
     } catch (e) {
@@ -111,7 +124,7 @@ async function stopTask(taskId) {
 
 async function openReport(taskId) {
     try {
-        const data = await fetch(`/api/tasks/${taskId}/report`).then(r => r.json());
+        const data = await fetch(`/api/tasks/${taskId}/report`, { headers: getAuthHeaders() }).then(r => r.json());
         document.getElementById('drawer-title').textContent = data.title;
         document.getElementById('drawer-subtitle').textContent = taskId;
 
@@ -154,7 +167,7 @@ async function submitDispatch() {
     try {
         const res = await fetch('/api/tasks/dispatch', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ prompt, surface })
         }).then(r => r.json());
 
@@ -168,7 +181,7 @@ async function submitDispatch() {
 
 async function syncCookies() {
     try {
-        const res = await fetch('/api/master/sync', { method: 'POST' }).then(r => r.json());
+        const res = await fetch('/api/master/sync', { method: 'POST', headers: getAuthHeaders() }).then(r => r.json());
         alert(`凭据同步完成！检测到母版 ${res.masterStatus?.totalCookies} 枚 Cookie`);
         pollStatus();
     } catch (e) {

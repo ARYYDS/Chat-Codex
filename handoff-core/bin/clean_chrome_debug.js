@@ -1,15 +1,21 @@
 'use strict';
-const { execSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 
 function cleanChromeDebugInstances() {
   console.log('[CleanChrome] Scanning running Chrome processes...');
   let jsonOutput = '';
   try {
-    jsonOutput = execSync(
-      'powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name = \'chrome.exe\'\\" | ForEach-Object { [PSCustomObject]@{ ProcessId = $_.ProcessId; CommandLine = $_.CommandLine } } | ConvertTo-Json -Compress"',
-      { encoding: 'utf-8', timeout: 8000 }
+    jsonOutput = execFileSync(
+      'pwsh.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | ForEach-Object { [PSCustomObject]@{ ProcessId = $_.ProcessId; CommandLine = $_.CommandLine } } | ConvertTo-Json -Compress",
+      ],
+      { encoding: 'utf-8', timeout: 8000, windowsHide: true }
     ).trim();
-  } catch (err) {
+  } catch {
     console.log('[CleanChrome] No Chrome processes found or query timed out.');
     return { killed: 0, preserved: 0 };
   }
@@ -42,10 +48,10 @@ function cleanChromeDebugInstances() {
       cmd.includes('sub-instance-2') ||
       cmd.includes('sub-instance-cdp');
 
-    if (isDebugInstance) {
+    if (isDebugInstance && Number.isInteger(pid) && pid > 0) {
       console.log(`[CleanChrome] Terminating debug Chrome PID ${pid}...`);
       try {
-        execSync(`taskkill /PID ${pid} /T /F`, { stdio: 'ignore' });
+        execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
         killed++;
       } catch {}
     } else {

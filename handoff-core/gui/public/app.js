@@ -146,7 +146,7 @@
     // -----------------------------------------------------------------------
     async fetchInitialStatus() {
       try {
-        const res = await fetch('/api/status');
+        const res = await fetch('/api/status', { headers: this.getAuthHeaders() });
         if (!res.ok) return;
         const data = await res.json();
 
@@ -278,7 +278,7 @@
 
       // Fetch Real Report & Diff from Server
       try {
-        const res = await fetch(`/api/tasks/${taskId}/report`);
+        const res = await fetch(`/api/tasks/${taskId}/report`, { headers: this.getAuthHeaders() });
         if (res.ok) {
           const reportData = await res.json();
           this.renderMarkdownReport(reportData);
@@ -463,11 +463,33 @@
     // -----------------------------------------------------------------------
     // REST API Clients & Handlers
     // -----------------------------------------------------------------------
+    getAuthToken() {
+      const meta = document.querySelector('meta[name="chat-codex-token"]');
+      return meta ? meta.getAttribute('content') : '';
+    }
+
+    getConfirmToken() {
+      const meta = document.querySelector('meta[name="chat-codex-confirm"]');
+      return meta ? meta.getAttribute('content') : '';
+    }
+
+    getAuthHeaders(extra = {}) {
+      const token = this.getAuthToken();
+      const headers = { ...extra };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      return headers;
+    }
+
     async callApi(endpoint, method = 'POST', body = null) {
       try {
+        const headers = this.getAuthHeaders({ 'Content-Type': 'application/json' });
+        if (endpoint === '/api/setup/install') {
+          const confirmToken = this.getConfirmToken();
+          if (confirmToken) headers['X-Confirm-Install'] = confirmToken;
+        }
         const options = {
           method,
-          headers: { 'Content-Type': 'application/json' }
+          headers
         };
         if (body) options.body = JSON.stringify(body);
 
@@ -666,7 +688,9 @@
       }
 
       try {
-        this.sseSource = new EventSource('/api/events');
+        const token = this.getAuthToken();
+        const sseUrl = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+        this.sseSource = new EventSource(sseUrl);
 
         this.sseSource.onopen = () => {
           this.isSSEConnected = true;

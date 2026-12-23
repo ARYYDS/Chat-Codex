@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   boolEnv,
   DEFAULT_CDP_PORT,
@@ -152,7 +153,7 @@ export async function launchChrome({
   return { child, state, version };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const arg = (name, fallback) => {
     const hit = process.argv.find((value) => value.startsWith(`--${name}=`));
     return hit ? hit.slice(name.length + 3) : fallback;

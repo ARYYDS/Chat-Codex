@@ -89,13 +89,13 @@
     "live:repo-thread-matrix": "node scripts/live-repo-thread-matrix.mjs",
     "live:chatgpt": "node scripts/live-chatgpt-smoke.mjs",
     "live:chatgpt:open": "npm run chrome",
-    "mcp:chrome": "chrome-devtools-mcp --browser-url=http://127.0.0.1:9222 --experimental-page-id-routing --usage-statistics=false --performance-crux=false",
+    "mcp:chrome": "chrome-devtools-mcp --browserUrl=http://127.0.0.1:9222 --no-performance-crux --no-usage-statistics --redactNetworkHeaders --idleTimeout=30m",
     "chrome:launch": "npm run chrome",
     "chrome:version": "npm run cdp:smoke",
     "test": "npm run test:deterministic"
   },
   "devDependencies": {
-    "chrome-devtools-mcp": "1.2.0"
+    "chrome-devtools-mcp": "^1.17.0"
   },
   "engines": {
     "node": ">=20"

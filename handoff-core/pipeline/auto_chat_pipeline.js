@@ -38,9 +38,13 @@ const { dumpCookiesFromBrowserTarget, injectCookiesToWorker } = require('../lib/
 const { parseJsonc } = require('../lib/jsonc-config-dispatcher');
 const { setModelAndEffort, CdpClient, checkTurnConvergence, downloadWorkOutputs, reloadAndHydrate, uploadFileViaCdp, STOP_BUTTON_SELECTORS, SEND_BUTTON_SELECTORS } = require('../lib/surface_manager');
 
-const BASE_OUT_DIR = loadConfig().historyRoot;
+function getBaseOutDir() {
+    return loadConfig().historyRoot;
+}
 
-const CDP_PORTS = loadConfig().cdpPorts;
+function getCdpPorts() {
+    return loadConfig().cdpPorts;
+}
 const CHATGPT_URL = 'https://chatgpt.com/';
 
 
@@ -271,25 +275,73 @@ function isContentIncomplete(text, searches) {
     return false;
 }
 
-// 统一输入框注入与发送
+// 统一输入框注入与发送 (使用 CDP Input.insertText + Input.dispatchKeyEvent，严禁 el.innerHTML)
 async function injectAndSendPrompt(clientOrWsUrl, promptText) {
-    const escaped = JSON.stringify(promptText);
-    const injectScript = `
-        (async () => {
+    let client = clientOrWsUrl;
+    let ownsClient = false;
+    if (typeof clientOrWsUrl === 'string') {
+        client = new CdpClient(clientOrWsUrl);
+        await client.connect();
+        ownsClient = true;
+    }
+
+    try {
+        if (typeof client.send === 'function') {
+            const focused = await client.eval(`(() => {
+                const el = document.querySelector('#prompt-textarea');
+                if (!el) return { success: false, error: 'no textarea' };
+                el.focus();
+                const sel = window.getSelection && window.getSelection();
+                if (sel) {
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    sel.deleteFromDocument();
+                }
+                return { success: true };
+            })()`);
+            if (!focused || !focused.success) {
+                return { success: false, error: focused?.error || 'no textarea' };
+            }
+
+            const lines = String(promptText).split('\n');
+            for (let i = 0; i < lines.length; i++) {
+                if (lines[i].length > 0) {
+                    await client.send('Input.insertText', { text: lines[i] });
+                }
+                if (i < lines.length - 1) {
+                    await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 8 });
+                    await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 8 });
+                }
+            }
+
+            return await client.eval(`(async () => {
+                for (let a = 0; a < 20; a++) {
+                    await new Promise(r => setTimeout(r, 200));
+                    const btn = document.querySelector('button[data-testid="send-button"]') ||
+                                document.querySelector('[data-testid="send-button"]') ||
+                                document.querySelector('button[aria-label="Send prompt"]') ||
+                                document.querySelector('button[aria-label*="Send"]');
+                    if (btn && !btn.disabled) {
+                        btn.click();
+                        return { success: true };
+                    }
+                }
+                return { success: false, error: 'send button disabled' };
+            })()`);
+        }
+
+        const escaped = JSON.stringify(promptText);
+        return await client.eval(`(async () => {
             const el = document.querySelector('#prompt-textarea');
             if (!el) return { success: false, error: 'no textarea' };
             el.focus();
-            const raw = ${escaped};
-            const paragraphs = raw.split('\\n').map(line => {
-                const escapedLine = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                return '<p>' + (escapedLine || '<br>') + '</p>';
-            }).join('');
-            el.innerHTML = paragraphs;
+            el.textContent = ${escaped};
             el.dispatchEvent(new Event('input', { bubbles: true }));
-
             for (let a = 0; a < 20; a++) {
                 await new Promise(r => setTimeout(r, 200));
-                const btn = document.querySelector('button[data-testid="send-button"]') || 
+                const btn = document.querySelector('button[data-testid="send-button"]') ||
                             document.querySelector('[data-testid="send-button"]') ||
                             document.querySelector('button[aria-label="Send prompt"]') ||
                             document.querySelector('button[aria-label*="Send"]');
@@ -299,12 +351,11 @@ async function injectAndSendPrompt(clientOrWsUrl, promptText) {
                 }
             }
             return { success: false, error: 'send button disabled' };
-        })()
-    `;
-    if (typeof clientOrWsUrl === 'string') {
-        return await evalCdp(clientOrWsUrl, injectScript, 10000);
-    } else {
-        return await clientOrWsUrl.eval(injectScript);
+        })()`);
+    } finally {
+        if (ownsClient && client) {
+            client.close();
+        }
     }
 }
 
@@ -753,7 +804,7 @@ async function executeSingleTask(port, task, taskIndex, totalTasks, projectInfo,
         const bucketStr = getTimeBucket(dateObj);
 
         // 【核心三层存储拓扑】PassSearchHistory / [项目标识] / [日期] / [4h桶] / [标题.md]
-        const targetDir = path.join(BASE_OUT_DIR, projectInfo.projectIdentifier, dateStr, bucketStr);
+        const targetDir = path.join(getBaseOutDir(), projectInfo.projectIdentifier, dateStr, bucketStr);
 
         if (!fs.existsSync(targetDir)) {
             fs.mkdirSync(targetDir, { recursive: true });

@@ -71,16 +71,30 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
   const TEST_PORT = 8799;
   const instance = await startGuiServer({ port: TEST_PORT });
   assert.equal(instance.port, TEST_PORT);
+  assert.equal(instance.host, '127.0.0.1');
+  assert.ok(instance.authToken && instance.authToken.length >= 32);
 
   const baseUrl = `http://127.0.0.1:${TEST_PORT}`;
+  const authHeaders = { Authorization: `Bearer ${instance.authToken}` };
 
   try {
+    // 0. Security invariants: missing token -> 401, foreign Origin -> 403, no wildcard CORS
+    const unauthStatus = await fetch(`${baseUrl}/api/status`);
+    assert.equal(unauthStatus.status, 401);
+    assert.equal(unauthStatus.headers.get('access-control-allow-origin'), null);
+
+    const foreignOriginRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { ...authHeaders, Origin: 'https://evil.example' },
+    });
+    assert.equal(foreignOriginRes.status, 403);
+
     // 1. 静态资源分发验证 (HTML, CSS, JS)
     const resHtml = await fetch(`${baseUrl}/index.html`);
     assert.equal(resHtml.status, 200);
     assert.match(resHtml.headers.get('content-type'), /text\/html/);
     const htmlBody = await resHtml.text();
     assert.ok(htmlBody.includes('Chat-Codex'), 'HTML should contain Chat-Codex');
+    assert.ok(htmlBody.includes('chat-codex-token'), 'HTML should inject session token meta');
 
     const resCss = await fetch(`${baseUrl}/styles.css`);
     assert.equal(resCss.status, 200);
@@ -91,7 +105,7 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
     assert.match(resJs.headers.get('content-type'), /application\/javascript/);
 
     // 2. GET /api/status
-    const resStatus = await fetch(`${baseUrl}/api/status`);
+    const resStatus = await fetch(`${baseUrl}/api/status`, { headers: authHeaders });
     assert.equal(resStatus.status, 200);
     const statusData = await resStatus.json();
     assert.equal(statusData.ok, true);
@@ -101,7 +115,7 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
     assert.ok(statusData.config);
 
     // 3. GET /api/telemetry
-    const resTelem = await fetch(`${baseUrl}/api/telemetry`);
+    const resTelem = await fetch(`${baseUrl}/api/telemetry`, { headers: authHeaders });
     assert.equal(resTelem.status, 200);
     const telemData = await resTelem.json();
     assert.equal(telemData.ok, true);
@@ -112,22 +126,22 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
     assert.ok(Array.isArray(telemData.memoryHistory));
 
     // 4. GET /api/workers
-    const resWorkers = await fetch(`${baseUrl}/api/workers`);
+    const resWorkers = await fetch(`${baseUrl}/api/workers`, { headers: authHeaders });
     assert.equal(resWorkers.status, 200);
     const workersData = await resWorkers.json();
     assert.equal(workersData.success, true);
     assert.equal(workersData.workers.length, 2);
 
-    // 5. POST /api/workers/gc
-    const resGc = await fetch(`${baseUrl}/api/workers/gc`, { method: 'POST' });
+    // 5. POST /api/workers/gc (no fabricated count when 0 tabs closed)
+    const resGc = await fetch(`${baseUrl}/api/workers/gc`, { method: 'POST', headers: authHeaders });
     assert.equal(resGc.status, 200);
     const gcData = await resGc.json();
     assert.equal(gcData.success, true);
-    assert.ok(gcData.closedTabsCount >= 1);
-    assert.ok(gcData.estimatedSavedMB >= 180);
+    assert.ok(gcData.closedTabsCount >= 0);
+    assert.equal(gcData.estimatedSavedMB, gcData.closedTabsCount * 180);
 
     // 6. GET /api/tasks
-    const resTasks = await fetch(`${baseUrl}/api/tasks`);
+    const resTasks = await fetch(`${baseUrl}/api/tasks`, { headers: authHeaders });
     assert.equal(resTasks.status, 200);
     const tasksData = await resTasks.json();
     assert.equal(tasksData.success, true);
@@ -135,7 +149,7 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
     assert.equal(tasksData.tasks[0].id, 1);
 
     // 7. GET /api/tasks/1/report
-    const resReport = await fetch(`${baseUrl}/api/tasks/1/report`);
+    const resReport = await fetch(`${baseUrl}/api/tasks/1/report`, { headers: authHeaders });
     assert.equal(resReport.status, 200);
     const reportData = await resReport.json();
     assert.equal(reportData.success, true);
@@ -146,7 +160,7 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
     // 8. POST /api/tasks/1/arbitrate
     const resArbitrate = await fetch(`${baseUrl}/api/tasks/1/arbitrate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action: 'reject',
         reason: 'Hallucination in Turnstile discussion',
@@ -159,10 +173,21 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
     assert.equal(arbData.id, '1');
     assert.equal(arbData.arbitration.action, 'reject');
 
-    // 9. POST /api/setup/install with dryRun
+    // 9. POST /api/setup/install requires confirmation token
+    const resSetupDenied = await fetch(`${baseUrl}/api/setup/install`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'all', dryRun: true }),
+    });
+    assert.equal(resSetupDenied.status, 403);
+
     const resSetup = await fetch(`${baseUrl}/api/setup/install`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+        'X-Confirm-Install': instance.confirmInstallToken,
+      },
       body: JSON.stringify({ target: 'all', dryRun: true }),
     });
     assert.equal(resSetup.status, 200);
@@ -175,7 +200,10 @@ test('gui-server: full HTTP and SSE server lifecycle and REST endpoints verifica
       const sseReq = http.request(
         `${baseUrl}/api/events`,
         {
-          headers: { Accept: 'text/event-stream' },
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${instance.authToken}`,
+          },
         },
         (sseRes) => {
           assert.equal(sseRes.statusCode, 200);

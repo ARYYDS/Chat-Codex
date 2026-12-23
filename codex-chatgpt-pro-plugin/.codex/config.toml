@@ -5,10 +5,11 @@
 [mcp_servers.chrome_devtools]
 command = "./node_modules/.bin/chrome-devtools-mcp"
 args = [
-  "--browser-url=http://127.0.0.1:9222",
-  "--experimental-page-id-routing",
-  "--usage-statistics=false",
-  "--performance-crux=false"
+  "--browserUrl=http://127.0.0.1:9222",
+  "--no-performance-crux",
+  "--no-usage-statistics",
+  "--redactNetworkHeaders",
+  "--idleTimeout=30m"
 ]
 cwd = "."
 startup_timeout_sec = 20

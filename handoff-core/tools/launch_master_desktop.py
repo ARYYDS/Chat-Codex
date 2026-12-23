@@ -1,4 +1,3 @@
-'use strict';
 # Python script to launch Chrome on WinSta0\Default interactive desktop
 import sys
 import os

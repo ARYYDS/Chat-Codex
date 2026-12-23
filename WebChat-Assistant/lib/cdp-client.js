@@ -1,12 +1,24 @@
+'use strict';
 const http = require('http');
 
 class CdpClient {
-    constructor(wsUrl) {
+    constructor(wsUrl, options = {}) {
         this.wsUrl = wsUrl;
         this.ws = null;
         this.msgId = 1;
         this.callbacks = new Map();
         this.eventListeners = new Map();
+        this.defaultTimeoutMs = options.timeoutMs || 15000;
+    }
+
+    _rejectPending(reason, filterSessionId = undefined) {
+        const err = reason instanceof Error ? reason : new Error(String(reason));
+        for (const [id, cb] of this.callbacks.entries()) {
+            if (filterSessionId !== undefined && cb.sessionId !== filterSessionId) continue;
+            clearTimeout(cb.timer);
+            this.callbacks.delete(id);
+            cb.reject(err);
+        }
     }
 
     async connect(timeoutMs = 10000) {
@@ -14,7 +26,9 @@ class CdpClient {
         if (!WS) throw new Error('Global WebSocket not available in current Node.js runtime.');
 
         return new Promise((resolve, reject) => {
+            let connected = false;
             const timer = setTimeout(() => {
+                if (connected) return;
                 if (this.ws) try { this.ws.close(); } catch (_) {}
                 reject(new Error(`CDP WebSocket connect timeout after ${timeoutMs}ms: ${this.wsUrl}`));
             }, timeoutMs);
@@ -27,13 +41,19 @@ class CdpClient {
             }
 
             this.ws.onopen = () => {
+                connected = true;
                 clearTimeout(timer);
                 resolve();
             };
 
             this.ws.onerror = (err) => {
                 clearTimeout(timer);
-                reject(err);
+                const error = err instanceof Error ? err : new Error('CDP WebSocket error');
+                if (!connected) {
+                    reject(error);
+                } else {
+                    this._rejectPending(error);
+                }
             };
 
             this.ws.onmessage = (event) => {
@@ -41,11 +61,20 @@ class CdpClient {
                     const raw = typeof event.data === 'string' ? event.data : event.data.toString();
                     const data = JSON.parse(raw);
 
+                    if (data.method === 'Target.detachedFromTarget' && data.params?.sessionId) {
+                        this._rejectPending(`Target detached (${data.params.sessionId})`, data.params.sessionId);
+                    } else if (data.method === 'Target.targetCrashed' || data.method === 'Inspector.targetCrashed') {
+                        this._rejectPending('Target crashed', data.sessionId);
+                    }
+
                     if (data.id && this.callbacks.has(data.id)) {
                         const cb = this.callbacks.get(data.id);
+                        clearTimeout(cb.timer);
                         this.callbacks.delete(data.id);
                         if (data.error) {
-                            cb.reject(new Error(data.error.message || JSON.stringify(data.error)));
+                            const err = new Error(data.error.message || JSON.stringify(data.error));
+                            err.cdpCode = data.error.code;
+                            cb.reject(err);
                         } else {
                             cb.resolve(data.result);
                         }
@@ -59,24 +88,31 @@ class CdpClient {
             };
 
             this.ws.onclose = () => {
-                for (const [, cb] of this.callbacks) {
-                    cb.reject(new Error('CDP connection closed'));
-                }
-                this.callbacks.clear();
+                clearTimeout(timer);
+                this._rejectPending('CDP connection closed');
             };
         });
     }
 
-    send(method, params = {}) {
+    send(method, params = {}, sessionId = undefined, timeoutMs = this.defaultTimeoutMs) {
         return new Promise((resolve, reject) => {
             if (!this.ws || this.ws.readyState !== 1) {
                 return reject(new Error('CDP WebSocket is not open'));
             }
             const id = ++this.msgId;
-            this.callbacks.set(id, { resolve, reject });
+            const timer = setTimeout(() => {
+                if (this.callbacks.has(id)) {
+                    this.callbacks.delete(id);
+                    reject(new Error(`CDP command timeout after ${timeoutMs}ms: ${method}`));
+                }
+            }, timeoutMs);
+            this.callbacks.set(id, { resolve, reject, timer, sessionId });
+            const payload = { id, method, params };
+            if (sessionId) payload.sessionId = sessionId;
             try {
-                this.ws.send(JSON.stringify({ id, method, params }));
+                this.ws.send(JSON.stringify(payload));
             } catch (err) {
+                clearTimeout(timer);
                 this.callbacks.delete(id);
                 reject(err);
             }
@@ -90,20 +126,21 @@ class CdpClient {
         this.eventListeners.get(event).push(handler);
     }
 
-    async evaluate(expression, awaitPromise = false) {
+    async evaluate(expression, awaitPromise = false, sessionId = undefined, timeoutMs = this.defaultTimeoutMs) {
         const res = await this.send('Runtime.evaluate', {
             expression,
             returnByValue: true,
             awaitPromise
-        });
+        }, sessionId, timeoutMs);
         if (res?.exceptionDetails) {
             const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text;
-            console.error('CDP Runtime.evaluate exception:', desc);
+            process.stderr.write(`CDP Runtime.evaluate exception: ${desc}\n`);
         }
         return res?.result?.value;
     }
 
     close() {
+        this._rejectPending('CDP client closed');
         if (this.ws) {
             try { this.ws.close(); } catch (_) {}
             this.ws = null;
@@ -112,61 +149,36 @@ class CdpClient {
 }
 
 class FlatSessionClient {
-    constructor(browserClient, sessionId, targetId) {
+    constructor(browserClient, sessionId, targetId, options = {}) {
         this.browserClient = browserClient;
         this.sessionId = sessionId;
         this.targetId = targetId;
-        this.msgId = 1;
-        this.callbacks = new Map();
-
-        this.browserClient.on('Target.receivedMessageFromTarget', (params) => {
-            if (params.sessionId !== this.sessionId) return;
-            try {
-                const data = JSON.parse(params.message);
-                if (data.id && this.callbacks.has(data.id)) {
-                    const cb = this.callbacks.get(data.id);
-                    this.callbacks.delete(data.id);
-                    if (data.error) {
-                        cb.reject(new Error(data.error.message || JSON.stringify(data.error)));
-                    } else {
-                        cb.resolve(data.result);
-                    }
-                }
-            } catch (_) {}
-        });
+        this.ownsBrowserClient = options.ownsBrowserClient !== false;
     }
 
-    send(method, params = {}) {
-        return new Promise((resolve, reject) => {
-            const id = ++this.msgId;
-            this.callbacks.set(id, { resolve, reject });
-            const rawMessage = JSON.stringify({ id, method, params });
-            this.browserClient.send('Target.sendMessageToTarget', {
-                message: rawMessage,
-                sessionId: this.sessionId
-            }).catch(reject);
-        });
+    send(method, params = {}, timeoutMs) {
+        return this.browserClient.send(method, params, this.sessionId, timeoutMs);
     }
 
-    async evaluate(expression, awaitPromise = false) {
-        const res = await this.send('Runtime.evaluate', {
-            expression,
-            returnByValue: true,
-            awaitPromise
-        });
-        return res?.result?.value;
+    async evaluate(expression, awaitPromise = false, timeoutMs) {
+        return this.browserClient.evaluate(expression, awaitPromise, this.sessionId, timeoutMs);
     }
 
     async close() {
         try {
             await this.browserClient.send('Target.detachFromTarget', { sessionId: this.sessionId });
         } catch (_) {}
+        finally {
+            if (this.ownsBrowserClient && this.browserClient) {
+                this.browserClient.close();
+            }
+        }
     }
 }
 
-function fetchJson(url) {
+function fetchJson(url, timeoutMs = 5000) {
     return new Promise((resolve, reject) => {
-        http.get(url, (res) => {
+        const req = http.get(url, (res) => {
             let buf = '';
             res.on('data', chunk => buf += chunk);
             res.on('end', () => {
@@ -176,7 +188,11 @@ function fetchJson(url) {
                     reject(e);
                 }
             });
-        }).on('error', reject);
+        });
+        req.setTimeout(timeoutMs, () => {
+            req.destroy(new Error(`HTTP timeout fetching ${url}`));
+        });
+        req.on('error', reject);
     });
 }
 
@@ -189,11 +205,16 @@ async function attachFlatSession(port, targetId) {
     const browserWs = await getBrowserWsUrl(port);
     const browserClient = new CdpClient(browserWs);
     await browserClient.connect();
-    const attachRes = await browserClient.send('Target.attachToTarget', {
-        targetId,
-        flatten: true
-    });
-    return new FlatSessionClient(browserClient, attachRes.sessionId, targetId);
+    try {
+        const attachRes = await browserClient.send('Target.attachToTarget', {
+            targetId,
+            flatten: true
+        });
+        return new FlatSessionClient(browserClient, attachRes.sessionId, targetId, { ownsBrowserClient: true });
+    } catch (err) {
+        browserClient.close();
+        throw err;
+    }
 }
 
 module.exports = {

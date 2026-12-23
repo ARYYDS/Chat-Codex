@@ -6,13 +6,16 @@
   "build": {
     "beforeDevCommand": "",
     "beforeBuildCommand": "",
-    "devUrl": "http://localhost:8765",
+    "devUrl": "http://127.0.0.1:8765",
     "frontendDist": "../gui/public"
   },
   "app": {
+    "withGlobalTauri": false,
     "windows": [
       {
+        "label": "main",
         "title": "WebChat-Assistant Studio",
+        "url": "http://127.0.0.1:8765",
         "width": 1440,
         "height": 900,
         "resizable": true,
@@ -21,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self' http://127.0.0.1:8765 http://localhost:8765; connect-src 'self' http://127.0.0.1:8765 http://localhost:8765 ws://127.0.0.1:8765; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {

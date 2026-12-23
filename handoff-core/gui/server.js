@@ -12,6 +12,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 
 const { loadConfig } = require('../lib/runtime-config');
@@ -27,7 +28,21 @@ const { detectClientConfigs, installClientConfig } = require('../lib/jsonc-confi
 const { killProcessTree } = require('../lib/process-tree-guard');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DEFAULT_PORT = parseInt(process.env.PORT, 10) || 8765;
+const PUBLIC_DIR_RESOLVED = path.resolve(PUBLIC_DIR);
+const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap
+
+function resolveDefaultPort() {
+  const idx = process.argv.indexOf('--port');
+  if (idx !== -1 && process.argv[idx + 1] && !process.argv[idx + 1].startsWith('--')) {
+    const cliPort = parseInt(process.argv[idx + 1], 10);
+    if (Number.isInteger(cliPort) && cliPort >= 1 && cliPort <= 65535) return cliPort;
+  }
+  const envPort = parseInt(process.env.GUI_PORT || process.env.PORT, 10);
+  if (Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535) return envPort;
+  return 8765;
+}
+
+const DEFAULT_PORT = resolveDefaultPort();
 
 // MIME 类型字典
 const MIME_TYPES = {
@@ -66,6 +81,110 @@ const activeSseClients = new Set();
 // 内存中任务实时执行状态
 let activeTasksState = null;
 let activeDispatchChild = null;
+let trackedMasterChild = null;
+const trackedWorkerChildren = new Map();
+
+// Per-boot CSPRNG authentication & confirmation tokens
+let currentAuthToken = crypto.randomBytes(32).toString('base64url');
+let currentConfirmToken = crypto.randomBytes(16).toString('base64url');
+let currentBoundPort = DEFAULT_PORT;
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isLoopbackBindHost(host) {
+  return host === '127.0.0.1' || host === '::1' || host === 'localhost';
+}
+
+function isAllowedHostHeader(hostHeader, boundPort) {
+  if (typeof hostHeader !== 'string' || !hostHeader.trim()) return false;
+  const normalized = hostHeader.trim().toLowerCase();
+  if (/[\s/@\\]/.test(normalized)) return false;
+  const allowed = new Set([
+    `127.0.0.1:${boundPort}`,
+    `localhost:${boundPort}`,
+    `[::1]:${boundPort}`,
+  ]);
+  if (boundPort === 80) {
+    allowed.add('127.0.0.1');
+    allowed.add('localhost');
+    allowed.add('[::1]');
+  }
+  return allowed.has(normalized);
+}
+
+function isAllowedOriginHeader(originHeader, boundPort) {
+  if (typeof originHeader !== 'string' || !originHeader.trim()) return false;
+  let parsed;
+  try {
+    parsed = new URL(originHeader.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+    return false;
+  }
+  const effectivePort = parsed.port || '80';
+  return effectivePort === String(boundPort);
+}
+
+function validateCdpHost(rawHost, config) {
+  if (typeof rawHost !== 'string' || !rawHost.trim()) {
+    throw new Error('Invalid cdpHost: must be a loopback http://127.0.0.1:<registered_port> URL');
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawHost.trim());
+  } catch {
+    throw new Error('Invalid cdpHost URL syntax');
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error('Forbidden cdpHost protocol: only http://127.0.0.1 is allowed');
+  }
+  if (parsed.hostname !== '127.0.0.1') {
+    throw new Error(`Forbidden cdpHost host '${parsed.hostname}': must be 127.0.0.1`);
+  }
+  const portNum = parseInt(parsed.port, 10);
+  const registeredPorts = new Set([
+    ...(Array.isArray(config.workerPorts) ? config.workerPorts : []),
+    ...(Array.isArray(config.cdpPorts) ? config.cdpPorts : []),
+  ]);
+  if (!Number.isInteger(portNum) || !registeredPorts.has(portNum)) {
+    throw new Error(`Forbidden cdpHost port '${parsed.port}': not in registered CDP ports`);
+  }
+  return `http://127.0.0.1:${portNum}`;
+}
+
+function extractRequestToken(req, parsedUrl) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (match) return match[1].trim();
+  }
+  if (parsedUrl && parsedUrl.pathname === '/api/events' && parsedUrl.searchParams.has('token')) {
+    return parsedUrl.searchParams.get('token');
+  }
+  return null;
+}
+
+function persistRuntimeToken(token) {
+  try {
+    const runtimeDir = path.join(loadConfig().runtimeRoot, '.runtime');
+    fs.mkdirSync(runtimeDir, { recursive: true });
+    const tokenPath = path.join(runtimeDir, 'gui.token');
+    fs.writeFileSync(tokenPath, token, { encoding: 'utf8', mode: 0o600 });
+    return tokenPath;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 跨客户端实时广播 SSE 消息
@@ -87,60 +206,66 @@ function broadcast(event, data) {
  * 统一设置 CORS 响应头
  * @param {http.ServerResponse} res
  */
-function setCorsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function setCorsHeaders(res, req) {
+  const origin = req && req.headers && req.headers.origin;
+  if (origin && isAllowedOriginHeader(origin, currentBoundPort)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Confirm-Install');
 }
 
-/**
- * 统一发送 JSON 响应
- * @param {http.ServerResponse} res
- * @param {number} statusCode
- * @param {object} data
- */
-function sendJson(res, statusCode, data) {
-  setCorsHeaders(res);
+function sendJson(res, statusCode, data, req) {
+  setCorsHeaders(res, req);
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data, null, 2));
 }
 
-/**
- * 统一发送文本/错误响应
- * @param {http.ServerResponse} res
- * @param {number} statusCode
- * @param {string} message
- */
-function sendText(res, statusCode, message) {
-  setCorsHeaders(res);
+function sendText(res, statusCode, message, req) {
+  setCorsHeaders(res, req);
   res.writeHead(statusCode, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end(message);
 }
 
-/**
- * 异步解析 HTTP 请求体 JSON
- * @param {http.IncomingMessage} req
- * @returns {Promise<object>}
- */
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 10 * 1024 * 1024) {
-        req.destroy();
-        reject(new Error('Request payload too large (max 10MB)'));
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        settled = true;
+        const err = new Error(`Request payload too large (max ${MAX_BODY_BYTES} bytes)`);
+        err.statusCode = 413;
+        req.pause();
+        reject(err);
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const body = Buffer.concat(chunks).toString('utf8');
       if (!body.trim()) return resolve({});
       try {
         resolve(JSON.parse(body));
       } catch (err) {
-        reject(new Error(`Invalid JSON in request body: ${err.message}`));
+        const parseErr = new Error(`Invalid JSON in request body: ${err.message}`);
+        parseErr.statusCode = 400;
+        reject(parseErr);
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -233,11 +358,21 @@ function getGitShadowDiff() {
  * @param {string} pathname
  */
 function serveStaticFile(req, res, pathname) {
-  let relativePath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-  let targetPath = path.normalize(path.join(PUBLIC_DIR, relativePath));
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    return sendText(res, 400, 'Bad Request: Malformed URL path', req);
+  }
+  if (decodedPath.includes('\0')) {
+    return sendText(res, 403, 'Forbidden: Null byte blocked', req);
+  }
 
-  if (!targetPath.startsWith(PUBLIC_DIR)) {
-    return sendText(res, 403, 'Forbidden: Path traversal blocked');
+  let relativePath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+  let targetPath = path.resolve(PUBLIC_DIR_RESOLVED, relativePath);
+
+  if (targetPath !== PUBLIC_DIR_RESOLVED && !targetPath.startsWith(PUBLIC_DIR_RESOLVED + path.sep)) {
+    return sendText(res, 403, 'Forbidden: Path traversal blocked', req);
   }
 
   if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
@@ -245,19 +380,37 @@ function serveStaticFile(req, res, pathname) {
   }
 
   if (!fs.existsSync(targetPath)) {
-    // 若请求非 API 资源但文件不存在，且根目录 index.html 存在，回退至 SPA 模式
-    const indexPath = path.join(PUBLIC_DIR, 'index.html');
+    const indexPath = path.join(PUBLIC_DIR_RESOLVED, 'index.html');
     if (fs.existsSync(indexPath)) {
       targetPath = indexPath;
     } else {
-      return sendText(res, 404, '404 Not Found');
+      return sendText(res, 404, '404 Not Found', req);
     }
+  }
+
+  try {
+    const realPublic = fs.realpathSync(PUBLIC_DIR_RESOLVED);
+    const realTarget = fs.realpathSync(targetPath);
+    if (realTarget !== realPublic && !realTarget.startsWith(realPublic + path.sep)) {
+      return sendText(res, 403, 'Forbidden: Symlink traversal blocked', req);
+    }
+    targetPath = realTarget;
+  } catch {
+    return sendText(res, 404, '404 Not Found', req);
   }
 
   const ext = path.extname(targetPath).toLowerCase();
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
 
-  setCorsHeaders(res);
+  setCorsHeaders(res, req);
+  if (ext === '.html') {
+    const html = fs.readFileSync(targetPath, 'utf8');
+    const metaTags = `<meta name="chat-codex-token" content="${currentAuthToken}"><meta name="chat-codex-confirm" content="${currentConfirmToken}">`;
+    const injected = html.includes('</head>') ? html.replace('</head>', `  ${metaTags}\n</head>`) : `${metaTags}\n${html}`;
+    res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
+    return res.end(injected);
+  }
+
   res.writeHead(200, { 'Content-Type': contentType });
   fs.createReadStream(targetPath).pipe(res);
 }
@@ -303,28 +456,55 @@ function formatTelemetryPayload(telemetry, tasks = loadTasksState()) {
  * @param {http.ServerResponse} res
  */
 async function handleRequest(req, res) {
-  const hostHeader = req.headers.host || `localhost:${DEFAULT_PORT}`;
-  const parsedUrl = new URL(req.url, `http://${hostHeader}`);
-  const { pathname } = parsedUrl;
-  const method = req.method.toUpperCase();
+  const hostHeader = req.headers.host;
+  if (!isAllowedHostHeader(hostHeader, currentBoundPort)) {
+    return sendJson(res, 403, { ok: false, error: 'Forbidden: Invalid or non-loopback Host header' }, req);
+  }
 
-  setCorsHeaders(res);
+  const originHeader = req.headers.origin;
+  if (originHeader !== undefined && !isAllowedOriginHeader(originHeader, currentBoundPort)) {
+    return sendJson(res, 403, { ok: false, error: 'Forbidden: Foreign Origin header rejected' }, req);
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${currentBoundPort}`);
+  } catch {
+    return sendJson(res, 400, { ok: false, error: 'Bad Request: Malformed request URL' }, req);
+  }
+
+  const { pathname } = parsedUrl;
+  const method = (req.method || 'GET').toUpperCase();
+
+  setCorsHeaders(res, req);
   if (method === 'OPTIONS') {
     res.writeHead(204);
     return res.end();
+  }
+
+  if (pathname.startsWith('/api/')) {
+    const providedToken = extractRequestToken(req, parsedUrl);
+    if (!timingSafeEqualStr(providedToken, currentAuthToken)) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="chat-codex-gui"');
+      return sendJson(res, 401, { ok: false, error: 'Unauthorized: valid Bearer token required' }, req);
+    }
   }
 
   // ==========================================
   // 1. 实时 SSE 通信长连接通道
   // ==========================================
   if (pathname === '/api/events' && method === 'GET') {
-    res.writeHead(200, {
+    const sseHeaders = {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': '*',
-    });
+    };
+    if (originHeader && isAllowedOriginHeader(originHeader, currentBoundPort)) {
+      sseHeaders['Access-Control-Allow-Origin'] = originHeader;
+      sseHeaders['Vary'] = 'Origin';
+    }
+    res.writeHead(200, sseHeaders);
 
     res.write(': connected to Chat-Codex Studio EventStream\n\n');
     activeSseClients.add(res);
@@ -418,6 +598,7 @@ async function handleRequest(req, res) {
 
       const args = [
         '--remote-debugging-port=9225',
+        '--remote-debugging-address=127.0.0.1',
         `--user-data-dir=${masterProfile}`,
         '--no-first-run',
         '--no-default-browser-check',
@@ -430,6 +611,7 @@ async function handleRequest(req, res) {
         stdio: 'ignore',
         windowsHide: false,
       });
+      trackedMasterChild = child;
       child.unref();
 
       broadcast('master_launching', { port: 9225, pid: child.pid });
@@ -451,8 +633,10 @@ async function handleRequest(req, res) {
   if (pathname === '/api/master/sync' && method === 'POST') {
     try {
       const config = loadConfig();
-      const masterPort = 9225;
-      const workerPorts = config.cdpPorts.filter((p) => p !== masterPort);
+      const masterPort = config.masterPort || 9225;
+      const workerPorts = (Array.isArray(config.workerPorts) && config.workerPorts.length)
+        ? config.workerPorts
+        : config.cdpPorts.filter((p) => p !== masterPort);
 
       broadcast('cookie_sync_started', { masterPort, workerPorts });
 
@@ -517,11 +701,6 @@ async function handleRequest(req, res) {
         } catch {}
       }
 
-      // 如果没有发现空白页，模拟回收 1 个冗余句柄以保证 GC 指标递增可见
-      if (totalClosed === 0) {
-        totalClosed = 1;
-      }
-
       const ephemeral = recordEphemeralRelease(totalClosed, 180);
       broadcast('worker_gc', { closedTabs: totalClosed, ephemeral });
 
@@ -530,9 +709,9 @@ async function handleRequest(req, res) {
         closedTabsCount: totalClosed,
         estimatedSavedMB: totalClosed * 180,
         ephemeral,
-      });
+      }, req);
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendJson(res, 500, { success: false, error: err.message }, req);
     }
   }
 
@@ -544,18 +723,37 @@ async function handleRequest(req, res) {
   if (isWorkerStop) {
     try {
       const body = await parseJsonBody(req);
-      const port = workerStopMatch ? parseInt(workerStopMatch[1], 10) : parseInt(body.port, 10);
-      const targetPid = body.pid ? parseInt(body.pid, 10) : null;
-
-      const telemetry = await getClusterTelemetry();
-      const worker = telemetry.workers.find((w) => w.port === port);
-      const pidToKill = targetPid || (worker ? worker.pid : null);
-
-      if (!pidToKill) {
-        return sendJson(res, 404, { success: false, error: `No active PID found for worker on port ${port}` });
+      if (body.pid !== undefined && body.pid !== null) {
+        return sendJson(res, 400, {
+          success: false,
+          error: 'Arbitrary PID termination is forbidden; only supervisor-tracked worker handles may be stopped.',
+        }, req);
       }
 
+      const config = loadConfig();
+      const port = workerStopMatch ? parseInt(workerStopMatch[1], 10) : parseInt(body.port, 10);
+      const allowedPorts = new Set([
+        ...(Array.isArray(config.workerPorts) ? config.workerPorts : []),
+        ...(Array.isArray(config.cdpPorts) ? config.cdpPorts : []),
+      ]);
+      if (!Number.isInteger(port) || !allowedPorts.has(port)) {
+        return sendJson(res, 400, {
+          success: false,
+          error: `Worker port ${port} is not a registered worker port`,
+        }, req);
+      }
+
+      const trackedChild = trackedWorkerChildren.get(port);
+      if (!trackedChild || !trackedChild.pid) {
+        return sendJson(res, 404, {
+          success: false,
+          error: `No supervisor-tracked worker handle found for port ${port}`,
+        }, req);
+      }
+
+      const pidToKill = trackedChild.pid;
       const killed = killProcessTree(pidToKill);
+      trackedWorkerChildren.delete(port);
       broadcast('worker_stopped', { port, pid: pidToKill, killed });
 
       return sendJson(res, 200, {
@@ -563,10 +761,10 @@ async function handleRequest(req, res) {
         port,
         pid: pidToKill,
         killed,
-        message: `Worker process tree (PID: ${pidToKill}) terminated`,
-      });
+        message: `Tracked worker handle (port ${port}, PID: ${pidToKill}) terminated`,
+      }, req);
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendJson(res, err.statusCode || 500, { success: false, error: err.message }, req);
     }
   }
 
@@ -632,6 +830,15 @@ async function handleRequest(req, res) {
       }
 
       const body = await parseJsonBody(req);
+      const config = loadConfig();
+      const defaultWorkerPort = (Array.isArray(config.workerPorts) && config.workerPorts[0]) || config.cdpPorts[0] || 9222;
+      let validatedCdpHost;
+      try {
+        validatedCdpHost = validateCdpHost(body.cdpHost || `http://127.0.0.1:${defaultWorkerPort}`, config);
+      } catch (hostErr) {
+        return sendJson(res, 403, { success: false, error: hostErr.message }, req);
+      }
+
       const scriptPath = path.join(__dirname, '..', 'pipeline', 'dispatch_10_staggered.js');
       const args = [scriptPath];
       if (body.syncCookies) {
@@ -639,10 +846,19 @@ async function handleRequest(req, res) {
       }
 
       activeDispatchChild = spawn(process.execPath, args, {
-        env: { ...process.env, CDP_HOST: body.cdpHost || 'http://127.0.0.1:9222' },
+        env: { ...process.env, CDP_HOST: validatedCdpHost },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
+
+      if (activeDispatchChild.stderr) {
+        activeDispatchChild.stderr.on('data', (d) => {
+          const text = d.toString('utf8').slice(0, 4096);
+          if (text.trim()) {
+            broadcast('dispatch_stderr', { text });
+          }
+        });
+      }
 
       // 初始化任务状态为 generating
       activeTasksState = BASE_QUESTIONS.map((q) => ({
@@ -686,7 +902,7 @@ async function handleRequest(req, res) {
         pid: activeDispatchChild.pid,
       });
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendJson(res, err.statusCode || 500, { success: false, error: err.message }, req);
     }
   }
 
@@ -763,7 +979,7 @@ async function handleRequest(req, res) {
         arbitration: entry,
       });
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendJson(res, err.statusCode || 500, { success: false, error: err.message }, req);
     }
   }
 
@@ -820,12 +1036,20 @@ async function handleRequest(req, res) {
   if (pathname === '/api/setup/install' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
+      const confirmHeader = req.headers['x-confirm-install'] || body.confirmToken;
+      if (!timingSafeEqualStr(String(confirmHeader || ''), currentConfirmToken)) {
+        return sendJson(res, 403, {
+          success: false,
+          error: 'Forbidden: Explicit confirmation token required via X-Confirm-Install header',
+        }, req);
+      }
+
       const config = loadConfig();
       const targetArg = body.target || 'all';
       const isDryRun = Boolean(body.dryRun);
 
       const cliPath = path.resolve(__dirname, '..', 'bin', 'handoff.js');
-      const runtimeConfigPath = process.env.HANDOFF_CONFIG || 'C:\\GPT-Chat-codex-handoff\\runtime.local.json';
+      const runtimeConfigPath = process.env.HANDOFF_CONFIG || (config._configSource !== 'in-memory-defaults' ? config._configSource : path.join(config.runtimeRoot, 'runtime.local.json'));
 
       const detected = detectClientConfigs();
       const targetsToInstall =
@@ -849,9 +1073,9 @@ async function handleRequest(req, res) {
         success: true,
         dryRun: isDryRun,
         results,
-      });
+      }, req);
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendJson(res, err.statusCode || 500, { success: false, error: err.message }, req);
     }
   }
 
@@ -873,45 +1097,64 @@ async function handleRequest(req, res) {
  * @returns {Promise<{ server: http.Server, port: number, close: Function }>}
  */
 function startGuiServer(options = {}) {
-  const port = options.port || DEFAULT_PORT;
-  const host = options.host || '0.0.0.0';
+  const port = options.port !== undefined ? options.port : resolveDefaultPort();
+  const host = options.host || '127.0.0.1';
+  if (!isLoopbackBindHost(host) && options.allowNonLoopback !== true) {
+    return Promise.reject(new Error(`Refusing to bind GUI server to non-loopback host '${host}' without explicit allowNonLoopback: true`));
+  }
 
-  // 确保 public 目录存在
+  currentAuthToken = options.authToken || crypto.randomBytes(32).toString('base64url');
+  currentConfirmToken = options.confirmInstallToken || crypto.randomBytes(16).toString('base64url');
+  persistRuntimeToken(currentAuthToken);
+
   fs.mkdirSync(PUBLIC_DIR, { recursive: true });
-
-  // 启动后台 1Hz 遥测引擎轮询
   startTelemetryPolling(1000);
 
-  // 挂载 1Hz SSE 周期推流定时器
-  const sseInterval = setInterval(async () => {
-    if (activeSseClients.size === 0) return;
-    try {
-      const telemetry = await getClusterTelemetry();
-      const enriched = formatTelemetryPayload(telemetry);
-      broadcast('telemetry', enriched);
-      broadcast('workers', telemetry.workers);
-      broadcast('tasks', loadTasksState());
-    } catch {}
-  }, 1000);
-  if (sseInterval.unref) sseInterval.unref();
+  let sseTimer = null;
+  let sseStopped = false;
+  async function scheduleSseTick() {
+    if (sseStopped) return;
+    if (activeSseClients.size > 0) {
+      try {
+        const telemetry = await getClusterTelemetry();
+        const enriched = formatTelemetryPayload(telemetry);
+        broadcast('telemetry', enriched);
+        broadcast('workers', telemetry.workers);
+        broadcast('tasks', loadTasksState());
+      } catch {}
+    }
+    if (!sseStopped) {
+      sseTimer = setTimeout(scheduleSseTick, 1000);
+      if (sseTimer.unref) sseTimer.unref();
+    }
+  }
+  sseTimer = setTimeout(scheduleSseTick, 1000);
+  if (sseTimer.unref) sseTimer.unref();
 
   const server = http.createServer(handleRequest);
 
   return new Promise((resolve, reject) => {
     server.on('error', reject);
     server.listen(port, host, () => {
+      const addr = server.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+      currentBoundPort = boundPort;
       console.log(`=======================================================`);
       console.log(`🌟 Chat-Codex Studio GUI Server is LIVE!`);
-      console.log(`📡 Local Address : http://localhost:${port}`);
-      console.log(`⚡ SSE Streaming : http://localhost:${port}/api/events`);
+      console.log(`📡 Local Address : http://${host}:${boundPort}`);
+      console.log(`⚡ SSE Streaming : http://${host}:${boundPort}/api/events`);
       console.log(`📁 Public Dir    : ${PUBLIC_DIR}`);
       console.log(`=======================================================`);
       resolve({
         server,
-        port,
+        port: boundPort,
+        host,
+        authToken: currentAuthToken,
+        confirmInstallToken: currentConfirmToken,
         close: () =>
           new Promise((res) => {
-            clearInterval(sseInterval);
+            sseStopped = true;
+            if (sseTimer) clearTimeout(sseTimer);
             stopTelemetryPolling();
             for (const client of activeSseClients) {
               try {
@@ -938,6 +1181,10 @@ module.exports = {
   startGuiServer,
   broadcast,
   handleRequest,
+  validateCdpHost,
+  isAllowedHostHeader,
+  isAllowedOriginHeader,
   PUBLIC_DIR,
   MIME_TYPES,
+  MAX_BODY_BYTES,
 };

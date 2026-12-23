@@ -1,4 +1,16 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { randomBytes } from "node:crypto";
 import { hostname, homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { repoRoot } from "./runtime-config.mjs";
@@ -16,9 +28,12 @@ export function chatGptProHome() {
 }
 
 export function browserProfileLockPaths(root = chatGptProHome()) {
-  const lockDir = resolve(root, "locks", "browser-profile.lock");
+  const locksRoot = resolve(root, "locks");
+  const lockDir = resolve(locksRoot, "browser-profile.lock");
   return {
     root,
+    locksRoot,
+    lockFile: resolve(locksRoot, "browser-profile.lockfile"),
     lockDir,
     ownerPath: resolve(lockDir, "owner.json"),
     heartbeatPath: resolve(lockDir, "heartbeat.json"),
@@ -29,17 +44,19 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function readJson(path) {
+function readJson(filePath) {
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
+    return JSON.parse(readFileSync(filePath, "utf8"));
   } catch {
     return null;
   }
 }
 
-function writeJson(path, value) {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+function atomicWriteJson(filePath, value) {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmpPath, filePath);
 }
 
 function pidAlive(pid) {
@@ -52,38 +69,49 @@ function pidAlive(pid) {
   }
 }
 
+function buildStatusFromPayload(lockPath, owner, heartbeat, staleLockTtlMs) {
+  const lastHeartbeatAt = heartbeat?.lastHeartbeatAt || owner?.startedAt || null;
+  const lastHeartbeatMs = lastHeartbeatAt ? Date.parse(lastHeartbeatAt) : NaN;
+  const ageMs = Number.isFinite(lastHeartbeatMs) ? Date.now() - lastHeartbeatMs : null;
+  const ownerAlive = pidAlive(owner?.pid);
+  return {
+    scope: "browser-profile",
+    path: lockPath,
+    busy: true,
+    owner: owner || null,
+    heartbeat: heartbeat || null,
+    ownerAlive,
+    stale: ageMs == null || ageMs > staleLockTtlMs,
+    ageMs,
+  };
+}
+
 export function readBrowserProfileLockStatus({
   root = chatGptProHome(),
   staleLockTtlMs = DEFAULT_STALE_LOCK_TTL_MS,
 } = {}) {
   const paths = browserProfileLockPaths(root);
-  if (!existsSync(paths.lockDir)) {
-    return {
-      scope: "browser-profile",
-      path: paths.lockDir,
-      busy: false,
-      owner: null,
-      heartbeat: null,
-      ownerAlive: null,
-      stale: false,
-      ageMs: null,
-    };
+
+  if (existsSync(paths.lockFile)) {
+    const payload = readJson(paths.lockFile);
+    return buildStatusFromPayload(paths.lockFile, payload?.owner || null, payload?.heartbeat || null, staleLockTtlMs);
   }
 
-  const owner = readJson(paths.ownerPath);
-  const heartbeat = readJson(paths.heartbeatPath);
-  const lastHeartbeatMs = heartbeat?.lastHeartbeatAt ? Date.parse(heartbeat.lastHeartbeatAt) : NaN;
-  const ageMs = Number.isFinite(lastHeartbeatMs) ? Date.now() - lastHeartbeatMs : null;
-  const ownerAlive = pidAlive(owner?.pid);
+  if (existsSync(paths.lockDir)) {
+    const owner = readJson(paths.ownerPath);
+    const heartbeat = readJson(paths.heartbeatPath);
+    return buildStatusFromPayload(paths.lockDir, owner, heartbeat, staleLockTtlMs);
+  }
+
   return {
     scope: "browser-profile",
-    path: paths.lockDir,
-    busy: true,
-    owner,
-    heartbeat,
-    ownerAlive,
-    stale: ageMs == null || ageMs > staleLockTtlMs,
-    ageMs,
+    path: paths.lockFile,
+    busy: false,
+    owner: null,
+    heartbeat: null,
+    ownerAlive: null,
+    stale: false,
+    ageMs: null,
   };
 }
 
@@ -121,102 +149,145 @@ function publicLockStatus(status, extra = {}) {
   };
 }
 
+function tryAtomicReclaimFile(lockFilePath, expectedRunId) {
+  const current = readJson(lockFilePath);
+  if (expectedRunId && current?.owner?.runId && current.owner.runId !== expectedRunId) {
+    return false;
+  }
+  const graveyard = `${lockFilePath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(lockFilePath, graveyard);
+    try {
+      unlinkSync(graveyard);
+    } catch {}
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryAtomicReclaimLegacyDir(lockDirPath) {
+  const graveyard = `${lockDirPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(lockDirPath, graveyard);
+    try {
+      rmSync(graveyard, { recursive: true, force: true });
+    } catch {}
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function acquireBrowserProfileLock({
   runId,
   alias = "",
   project = null,
   root = chatGptProHome(),
   timeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
-  noWait = false,
   staleLockTtlMs = DEFAULT_STALE_LOCK_TTL_MS,
-  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+  noWait = false,
 } = {}) {
-  if (!runId) throw new Error("runId is required to acquire the browser profile lock.");
-
+  if (!runId) throw new Error("acquireBrowserProfileLock requires runId.");
   const paths = browserProfileLockPaths(root);
-  const startedAtMs = Date.now();
-  const owner = createOwner({ runId, alias, project });
-  let staleLockReclaimed = false;
-  let staleLockDetected = false;
+  mkdirSync(paths.locksRoot, { recursive: true, mode: 0o700 });
 
-  mkdirSync(dirname(paths.lockDir), { recursive: true });
+  const startedAtMs = Date.now();
+  let staleLockDetected = false;
+  let staleLockReclaimed = false;
 
   while (true) {
-    try {
-      mkdirSync(paths.lockDir);
-      writeJson(paths.ownerPath, owner);
-      writeJson(paths.heartbeatPath, { runId, lastHeartbeatAt: nowIso() });
-      const acquiredAtMs = Date.now();
-      const interval = setInterval(() => {
-        try {
-          const currentOwner = readJson(paths.ownerPath);
-          if (currentOwner?.runId === runId) {
-            writeJson(paths.heartbeatPath, { runId, lastHeartbeatAt: nowIso() });
-          }
-        } catch {
-          // Best-effort heartbeat; acquire/release paths report authoritative errors.
+    // Handle legacy directory-based lock (for compatibility with pre-existing lockDirs)
+    if (!existsSync(paths.lockFile) && existsSync(paths.lockDir)) {
+      const legacyStatus = readBrowserProfileLockStatus({ root, staleLockTtlMs });
+      if (legacyStatus.stale && (legacyStatus.ownerAlive === false || legacyStatus.ownerAlive === null)) {
+        staleLockDetected = true;
+        if (tryAtomicReclaimLegacyDir(paths.lockDir)) {
+          staleLockReclaimed = true;
+          continue;
         }
-      }, heartbeatIntervalMs);
-      interval.unref?.();
+      } else {
+        if (legacyStatus.stale) staleLockDetected = true;
+        const waitedMs = Date.now() - startedAtMs;
+        const lock = publicLockStatus(legacyStatus, {
+          waitMs: waitedMs,
+          staleLockDetected,
+          staleLockReclaimed,
+        });
+        if (noWait) {
+          throw lockError("lock.busy", "Browser profile lock is already held.", { lock, owner: legacyStatus.owner || null });
+        }
+        if (waitedMs >= timeoutMs) {
+          throw lockError("lock.timeout", "Timed out waiting for the browser profile lock.", { lock, owner: legacyStatus.owner || null });
+        }
+        await sleep(50);
+        continue;
+      }
+    }
+
+    const owner = createOwner({ runId, alias, project });
+    const heartbeat = { runId, pid: process.pid, lastHeartbeatAt: owner.startedAt };
+    const payloadStr = `${JSON.stringify({ owner, heartbeat }, null, 2)}\n`;
+
+    let fd = null;
+    try {
+      // Single atomic OS-level exclusive create (`wx` -> O_CREAT | O_EXCL) eliminating mkdir/owner TOCTOU
+      fd = openSync(paths.lockFile, "wx", 0o600);
+      writeSync(fd, payloadStr, 0, "utf8");
+      closeSync(fd);
+      fd = null;
 
       let released = false;
-      const baseReceipt = {
-        scope: "browser-profile",
-        path: paths.lockDir,
-        waitMs: acquiredAtMs - startedAtMs,
-        acquiredAt: new Date(acquiredAtMs).toISOString(),
-        staleLockDetected,
-        staleLockReclaimed,
+      const writeHeartbeat = () => {
+        if (released) return;
+        const current = readJson(paths.lockFile);
+        if (current?.owner?.runId !== runId) return;
+        const nextHeartbeat = { runId, pid: process.pid, lastHeartbeatAt: nowIso() };
+        try {
+          atomicWriteJson(paths.lockFile, { owner, heartbeat: nextHeartbeat });
+        } catch {}
       };
 
-      return {
-        owner,
-        receipt() {
-          return {
-            ...baseReceipt,
-            heldMs: Date.now() - acquiredAtMs,
-            released,
-          };
-        },
-        async release() {
-          clearInterval(interval);
-          const currentOwner = readJson(paths.ownerPath);
-          if (currentOwner?.runId !== runId) {
-            const error = lockError(
-              "lock.release_failed",
-              "Browser profile lock owner changed before release.",
-              {
-                lock: {
-                  ...baseReceipt,
-                  heldMs: Date.now() - acquiredAtMs,
-                  released: false,
-                  currentOwner,
-                },
-                owner,
-              },
-            );
-            throw error;
-          }
-          rmSync(paths.lockDir, { recursive: true, force: true });
-          released = true;
-          return {
-            ...baseReceipt,
-            heldMs: Date.now() - acquiredAtMs,
-            released: true,
-            releasedAt: nowIso(),
-          };
-        },
+      const timer = setInterval(writeHeartbeat, HEARTBEAT_INTERVAL_MS);
+      timer.unref?.();
+
+      const waitMs = Date.now() - startedAtMs;
+      const release = async () => {
+        if (released) return;
+        released = true;
+        clearInterval(timer);
+        const current = readJson(paths.lockFile);
+        if (!current || current?.owner?.runId === runId) {
+          try {
+            unlinkSync(paths.lockFile);
+          } catch {}
+        }
       };
+
+      const receipt = () => ({
+        scope: "browser-profile",
+        path: paths.lockFile,
+        owner,
+        waitMs,
+        staleLockDetected,
+        staleLockReclaimed,
+      });
+
+      return { owner, path: paths.lockFile, release, receipt, heartbeat: writeHeartbeat };
     } catch (error) {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
       if (error?.code !== "EEXIST") throw error;
 
       const status = readBrowserProfileLockStatus({ root, staleLockTtlMs });
       if (status.stale) {
         staleLockDetected = true;
         if (status.ownerAlive === false || status.ownerAlive === null) {
-          rmSync(paths.lockDir, { recursive: true, force: true });
-          staleLockReclaimed = true;
-          continue;
+          if (tryAtomicReclaimFile(paths.lockFile, status.owner?.runId)) {
+            staleLockReclaimed = true;
+            continue;
+          }
         }
       }
 
@@ -234,7 +305,7 @@ export async function acquireBrowserProfileLock({
         throw lockError("lock.timeout", "Timed out waiting for the browser profile lock.", { lock, owner: status.owner || null });
       }
 
-      await sleep(250);
+      await sleep(50);
     }
   }
 }

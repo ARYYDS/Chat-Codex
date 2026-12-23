@@ -18,7 +18,9 @@ const fs = require('fs');
 const path = require('path');
 
 const { loadConfig, projectId } = require('../lib/runtime-config');
-const BASE_DIR = loadConfig().historyRoot;
+function getBaseDir() {
+    return loadConfig().historyRoot;
+}
 
 function atomicWriteFileSync(targetPath, content) {
     const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
@@ -319,7 +321,7 @@ function generateCodeGraphJson(projectName, projectDir, dates, totalDocs, totalW
 // 为单个项目构建并落盘 README.md 与 codegraph.json
 function buildProjectIndex(projectName) {
     projectId(projectName);
-    const projectDir = path.join(BASE_DIR, projectName);
+    const projectDir = path.join(getBaseDir(), projectName);
     if (!fs.existsSync(projectDir)) return;
 
     console.log(`🔨 正在构建项目 [${projectName}] 的自动化索引与 CodeGraph...`);
@@ -459,18 +461,19 @@ function buildGlobalMasterIndex(projectSummaries) {
         ''
     ].join('\n');
 
-    atomicWriteFileSync(path.join(BASE_DIR, 'README.md'), globalReadmeContent);
+    atomicWriteFileSync(path.join(getBaseDir(), 'README.md'), globalReadmeContent);
     console.log(`   ✨ 全局总索引生成完毕: PassSearchHistory/README.md`);
 }
 
 // 供外部全量调用的入口函数
 function buildAllIndexes() {
-    if (!fs.existsSync(BASE_DIR)) {
-        console.log(`⚠️ 目录不存在: ${BASE_DIR}`);
+    const baseDir = getBaseDir();
+    if (!fs.existsSync(baseDir)) {
+        console.log(`⚠️ 目录不存在: ${baseDir}`);
         return [];
     }
 
-    const projects = fs.readdirSync(BASE_DIR, { withFileTypes: true })
+    const projects = fs.readdirSync(baseDir, { withFileTypes: true })
         .filter(d => d.isDirectory() && !/^\d{4}-\d{2}-\d{2}$/.test(d.name))
         .map(d => d.name);
 
@@ -497,11 +500,12 @@ function updateProjectIndex(projectName) {
     if (!projectName) return;
     const res = buildProjectIndex(projectName);
     // 同时刷新全局总索引
-    const projects = fs.readdirSync(BASE_DIR, { withFileTypes: true })
+    const baseDir = getBaseDir();
+    const projects = fs.readdirSync(baseDir, { withFileTypes: true })
         .filter(d => d.isDirectory() && !/^\d{4}-\d{2}-\d{2}$/.test(d.name))
         .map(d => d.name);
     const summaries = projects.map(p => {
-        const { totalDocs, totalWords } = scanProjectDirectory(path.join(BASE_DIR, p));
+        const { totalDocs, totalWords } = scanProjectDirectory(path.join(baseDir, p));
         return { projectName: p, totalDocs, totalWords };
     });
     buildGlobalMasterIndex(summaries);

@@ -1,42 +1,48 @@
+'use strict';
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
-const RUNTIME_ROOT = 'C:\\GPT-Chat-codex-handoff';
-const CONFIG_FILE = path.join(RUNTIME_ROOT, 'runtime.local.json');
+const LEGACY_RUNTIME_ROOT = 'C:\\GPT-Chat-codex-handoff';
+const RUNTIME_ROOT = process.env.WEBCHAT_RUNTIME_ROOT || (fs.existsSync(LEGACY_RUNTIME_ROOT) ? LEGACY_RUNTIME_ROOT : path.join(os.tmpdir(), 'webchat-assistant'));
+const CONFIG_FILE = process.env.WEBCHAT_CONFIG || process.env.HANDOFF_CONFIG || path.join(RUNTIME_ROOT, 'runtime.local.json');
 
-const DEFAULT_CONFIG = {
-    masterPort: 9225,
-    workerPorts: [9222, 9223],
-    masterSeedDir: path.join(RUNTIME_ROOT, 'master-seed-profile'),
-    historyRoot: path.join(RUNTIME_ROOT, 'PassSearchHistory'),
-    runsRoot: path.join(RUNTIME_ROOT, 'runs'),
-    tokenLedgerFile: path.join(RUNTIME_ROOT, 'runs', 'token_ledger.json'),
-    chromeExecutable: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    guiPort: 8765
-};
+function buildDefaultConfig(rootDir = RUNTIME_ROOT) {
+    return {
+        masterPort: 9225,
+        workerPorts: [9222, 9223],
+        masterSeedDir: path.join(rootDir, 'master-seed-profile'),
+        historyRoot: path.join(rootDir, 'PassSearchHistory'),
+        runsRoot: path.join(rootDir, 'runs'),
+        tokenLedgerFile: path.join(rootDir, 'runs', 'token_ledger.json'),
+        chromeExecutable: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        guiPort: parseInt(process.env.GUI_PORT || process.env.PORT, 10) || 8765
+    };
+}
 
-function ensureDirs() {
-    [RUNTIME_ROOT, DEFAULT_CONFIG.masterSeedDir, DEFAULT_CONFIG.historyRoot, DEFAULT_CONFIG.runsRoot].forEach(dir => {
-        if (!fs.existsSync(dir)) {
-            try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
+const DEFAULT_CONFIG = buildDefaultConfig();
+
+function ensureDirs(config = DEFAULT_CONFIG) {
+    [path.dirname(config.runsRoot), config.masterSeedDir, config.historyRoot, config.runsRoot].forEach(dir => {
+        if (dir && !fs.existsSync(dir)) {
+            try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
         }
     });
 }
 
 function loadConfig() {
-    ensureDirs();
-    if (!fs.existsSync(CONFIG_FILE)) {
+    const candidate = process.env.WEBCHAT_CONFIG || process.env.HANDOFF_CONFIG || CONFIG_FILE;
+    if (candidate && fs.existsSync(candidate)) {
         try {
-            fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf-8');
-        } catch (e) {}
-        return DEFAULT_CONFIG;
+            const raw = fs.readFileSync(candidate, 'utf-8').replace(/^\uFEFF/, '');
+            const merged = Object.assign({}, buildDefaultConfig(), JSON.parse(raw));
+            ensureDirs(merged);
+            return merged;
+        } catch (_) {}
     }
-    try {
-        const raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
-        return Object.assign({}, DEFAULT_CONFIG, JSON.parse(raw));
-    } catch (e) {
-        return DEFAULT_CONFIG;
-    }
+    const defaults = buildDefaultConfig();
+    ensureDirs(defaults);
+    return defaults;
 }
 
 function getChromePath() {

@@ -1,4 +1,6 @@
+'use strict';
 const readline = require('readline');
+const util = require('util');
 const { TOOLS, handleToolCall } = require('./tools');
 const { RESOURCES, handleResourceRead } = require('./resources');
 
@@ -8,20 +10,26 @@ class McpServer {
     }
 
     start() {
+        // Redirect all console output to stderr so stdout carries strictly JSON-RPC 2.0 frames
+        const logToStderr = (...args) => {
+            process.stderr.write(util.format(...args) + '\n');
+        };
+        console.log = logToStderr;
+        console.info = logToStderr;
+        console.warn = logToStderr;
+        console.debug = logToStderr;
+
+        // Never pass output: process.stdout to readline on stdio MCP transports
         this.rl = readline.createInterface({
             input: process.stdin,
-            output: process.stdout,
             terminal: false
         });
 
         this.rl.on('line', async (line) => {
             if (!line.trim()) return;
+            let request;
             try {
-                const request = JSON.parse(line);
-                const response = await this.handleMessage(request);
-                if (response) {
-                    process.stdout.write(JSON.stringify(response) + '\n');
-                }
+                request = JSON.parse(line);
             } catch (err) {
                 const errorResp = {
                     jsonrpc: '2.0',
@@ -32,6 +40,28 @@ class McpServer {
                     }
                 };
                 process.stdout.write(JSON.stringify(errorResp) + '\n');
+                return;
+            }
+
+            try {
+                const response = await this.handleMessage(request);
+                if (response) {
+                    process.stdout.write(JSON.stringify(response) + '\n');
+                }
+            } catch (err) {
+                if (request && Object.prototype.hasOwnProperty.call(request, 'id') && request.id !== undefined) {
+                    const internalResp = {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        error: {
+                            code: -32603,
+                            message: `Internal error: ${err.message}`
+                        }
+                    };
+                    process.stdout.write(JSON.stringify(internalResp) + '\n');
+                } else {
+                    process.stderr.write(`[MCP Server] Unhandled notification error: ${err.message}\n`);
+                }
             }
         });
 
@@ -39,10 +69,18 @@ class McpServer {
     }
 
     async handleMessage(req) {
+        if (!req || typeof req !== 'object') {
+            return {
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32600, message: 'Invalid Request' }
+            };
+        }
+
         const { id, method, params } = req;
 
-        // Notifications without id do not require a response
-        if (id === undefined || id === null) {
+        // Notifications without `id` MUST be ignored silently (no response / no -32601)
+        if (!Object.prototype.hasOwnProperty.call(req, 'id') || id === undefined) {
             return null;
         }
 
@@ -76,7 +114,7 @@ class McpServer {
                     };
 
                 case 'tools/call': {
-                    const { name, arguments: args } = params;
+                    const { name, arguments: args } = params || {};
                     const result = await handleToolCall(name, args || {});
                     return {
                         jsonrpc: '2.0',
@@ -100,7 +138,7 @@ class McpServer {
                     };
 
                 case 'resources/read': {
-                    const { uri } = params;
+                    const { uri } = params || {};
                     const resource = await handleResourceRead(uri);
                     return {
                         jsonrpc: '2.0',
@@ -132,7 +170,7 @@ class McpServer {
                 jsonrpc: '2.0',
                 id,
                 error: {
-                    code: -32000,
+                    code: -32603,
                     message: err.message
                 }
             };

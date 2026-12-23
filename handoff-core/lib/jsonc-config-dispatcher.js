@@ -1,41 +1,169 @@
 'use strict';
 
 /**
- * 客户端配置 JSONC 注释容错与异构语法分流器
- * 1. 解决 Cursor / VS Code 配置文件含 // 注释导致原生 JSON.parse 崩溃的问题
- * 2. 区分 VS Code 原生 ("servers") 与 Cursor / Claude ("mcpServers") 的格式差异
- * 3. 注入 Node 绝对可执行文件路径，防止 GUI 客户端找不到全局环境变量报 spawn node ENOENT
+ * 客户端配置 JSONC 状态机解析与异构语法分流器
+ * 1. 零依赖字符状态机解析 JSONC（严格保留字符串内 URL `https://`、`/*` 与逗号）并剥离 UTF-8 BOM
+ * 2. 解析失败严禁重置为空 `{}` 覆盖用户配置；落盘前强制生成 `.bak` 并使用临时文件原子 rename
+ * 3. 区分 VS Code `settings.json` (`mcp.servers`) 与 Cursor / Claude / Antigravity (`mcpServers`)
  */
 
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+
+function stripJsonc(rawText) {
+  if (typeof rawText !== 'string') {
+    throw new SyntaxError('JSONC input must be a string');
+  }
+  const text = rawText.replace(/^\uFEFF/, '');
+
+  // Pass 1: strip // and /* */ comments strictly outside double-quoted strings
+  let withoutComments = '';
+  let inString = false;
+  let escape = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') {
+        inLineComment = false;
+        withoutComments += ch;
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      } else if (ch === '\n') {
+        withoutComments += '\n';
+      }
+      continue;
+    }
+
+    if (inString) {
+      withoutComments += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      withoutComments += ch;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+
+    withoutComments += ch;
+  }
+
+  if (inBlockComment) {
+    throw new SyntaxError('Unterminated block comment in JSONC');
+  }
+
+  // Pass 2: strip trailing commas strictly outside double-quoted strings
+  let output = '';
+  inString = false;
+  escape = false;
+  for (let i = 0; i < withoutComments.length; i++) {
+    const ch = withoutComments[i];
+    if (inString) {
+      output += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      output += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < withoutComments.length && /\s/.test(withoutComments[j])) j++;
+      if (withoutComments[j] === '}' || withoutComments[j] === ']') {
+        continue;
+      }
+    }
+    output += ch;
+  }
+
+  return output;
+}
 
 function parseJsonc(text) {
   if (typeof text !== 'string') return {};
-  // Match strings, escaped characters, or comments (block & line)
-  // If group 1 (comment) matched, replace with empty string; otherwise keep the string token intact
-  const clean = text
-    .replace(/\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4})|"(?:\\.|[^"\\])*"|(\/\/[^\r\n]*|\/\*[\s\S]*?\*\/)/g, (match, comment) => {
-      return comment ? '' : match;
-    })
-    .replace(/,\s*([}\]])/g, '$1');
-  return JSON.parse(clean);
+  const cleaned = stripJsonc(text);
+  if (!cleaned.trim()) return {};
+  return JSON.parse(cleaned);
 }
 
-function generateClientConfig(clientType, handoffCliPath, runtimeConfigPath = 'C:\\GPT-Chat-codex-handoff\\runtime.local.json') {
+function atomicWriteJsonWithBackup(targetPath, data) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  let backupPath = null;
+  if (fs.existsSync(targetPath)) {
+    backupPath = `${targetPath}.bak`;
+    fs.copyFileSync(targetPath, backupPath);
+  }
+  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, targetPath);
+  return backupPath;
+}
+
+function generateClientConfig(clientType, handoffCliPath, runtimeConfigPath) {
   const nodeBinary = process.execPath;
   const scriptPath = path.resolve(handoffCliPath);
+  const resolvedRuntimePath = runtimeConfigPath || process.env.HANDOFF_CONFIG || path.join(os.tmpdir(), 'chat-codex-handoff', 'runtime.local.json');
 
   const entry = {
     command: nodeBinary,
     args: ['--dns-result-order=ipv4first', scriptPath, 'mcp'],
     env: {
       NODE_OPTIONS: '--dns-result-order=ipv4first',
-      HANDOFF_CONFIG: runtimeConfigPath,
+      HANDOFF_CONFIG: resolvedRuntimePath,
     },
   };
 
-  if (clientType === 'vscode' || clientType === 'vscode-native') {
-    // VS Code 原生 MCP 规范使用 "servers"
+  if (clientType === 'vscode') {
+    return {
+      mcp: {
+        servers: {
+          'chat-codex': entry,
+        },
+      },
+    };
+  }
+
+  if (clientType === 'vscode-native') {
     return {
       servers: {
         'chat-codex': entry,
@@ -43,7 +171,6 @@ function generateClientConfig(clientType, handoffCliPath, runtimeConfigPath = 'C
     };
   }
 
-  // Cursor, Claude Desktop, Windsurf, Roo Code 等使用标准 "mcpServers"
   return {
     mcpServers: {
       'chat-codex': entry,
@@ -51,11 +178,9 @@ function generateClientConfig(clientType, handoffCliPath, runtimeConfigPath = 'C
   };
 }
 
-const fs = require('node:fs');
-
 function getKnownClientTargets() {
-  const appData = process.env.APPDATA || '';
-  const userProfile = process.env.USERPROFILE || '';
+  const userProfile = process.env.USERPROFILE || os.homedir();
+  const appData = process.env.APPDATA || path.join(userProfile, 'AppData', 'Roaming');
 
   return [
     {
@@ -97,13 +222,13 @@ function getKnownClientTargets() {
       id: 'antigravity',
       name: 'Google Antigravity MCP',
       type: 'mcpServers',
-      configPath: path.join(userProfile, '.gemini', 'config', 'mcp_config.json'),
-      dirPath: path.join(userProfile, '.gemini', 'config'),
+      configPath: path.join(userProfile, '.gemini', 'antigravity', 'mcp_config.json'),
+      dirPath: path.join(userProfile, '.gemini', 'antigravity'),
     },
     {
       id: 'vscode',
       name: 'VS Code Native MCP',
-      type: 'servers',
+      type: 'vscode-settings-mcp',
       configPath: path.join(appData, 'Code', 'User', 'settings.json'),
       dirPath: path.join(appData, 'Code', 'User'),
     },
@@ -120,9 +245,11 @@ function detectClientConfigs() {
       try {
         const raw = fs.readFileSync(t.configPath, 'utf8');
         const parsed = parseJsonc(raw);
-        installed = Boolean(
-          (t.type === 'servers' ? parsed.servers?.['chat-codex'] : parsed.mcpServers?.['chat-codex'])
-        );
+        if (t.type === 'vscode-settings-mcp') {
+          installed = Boolean(parsed?.mcp?.servers?.['chat-codex'] || parsed?.servers?.['chat-codex']);
+        } else {
+          installed = Boolean(parsed?.mcpServers?.['chat-codex']);
+        }
       } catch {}
     }
     return {
@@ -139,42 +266,42 @@ function installClientConfig(targetId, handoffCliPath, runtimeConfigPath, option
   const target = targets.find(t => t.id === targetId);
   if (!target) throw new Error(`Unknown client target: ${targetId}`);
 
+  const configPath = options.overrideConfigPath || target.configPath;
   const generated = generateClientConfig(target.id, handoffCliPath, runtimeConfigPath);
   if (options.dryRun) {
-    return { target: target.name, path: target.configPath, dryRun: true, generated };
+    return { target: target.name, path: configPath, dryRun: true, generated };
   }
 
-  fs.mkdirSync(target.dirPath, { recursive: true });
   let existing = {};
-  if (fs.existsSync(target.configPath)) {
-    try {
-      const raw = fs.readFileSync(target.configPath, 'utf8');
-      existing = parseJsonc(raw);
-    } catch (err) {
-      // Create backup if unparseable
-      const backup = `${target.configPath}.bak-${Date.now()}`;
-      fs.copyFileSync(target.configPath, backup);
-      existing = {};
+  if (fs.existsSync(configPath)) {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    // Never silently reset `{}` on parse failure — abort cleanly to protect user settings
+    const parsed = parseJsonc(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Refusing to overwrite non-object config file: ${configPath}`);
     }
+    existing = parsed;
   }
 
-  if (target.type === 'servers') {
-    existing.servers = existing.servers || {};
-    existing.servers['chat-codex'] = generated.servers['chat-codex'];
+  if (target.type === 'vscode-settings-mcp') {
+    existing.mcp = (existing.mcp && typeof existing.mcp === 'object') ? existing.mcp : {};
+    existing.mcp.servers = (existing.mcp.servers && typeof existing.mcp.servers === 'object') ? existing.mcp.servers : {};
+    existing.mcp.servers['chat-codex'] = generated.mcp.servers['chat-codex'];
   } else {
-    existing.mcpServers = existing.mcpServers || {};
+    existing.mcpServers = (existing.mcpServers && typeof existing.mcpServers === 'object') ? existing.mcpServers : {};
     existing.mcpServers['chat-codex'] = generated.mcpServers['chat-codex'];
   }
 
-  fs.writeFileSync(target.configPath, JSON.stringify(existing, null, 2), 'utf8');
-  return { target: target.name, path: target.configPath, installed: true };
+  const backupPath = atomicWriteJsonWithBackup(configPath, existing);
+  return { target: target.name, path: configPath, backupPath, installed: true };
 }
 
 module.exports = {
+  stripJsonc,
   parseJsonc,
+  atomicWriteJsonWithBackup,
   generateClientConfig,
   getKnownClientTargets,
   detectClientConfigs,
   installClientConfig,
 };
-

@@ -48,7 +48,9 @@ assert.equal(marketplace.plugins?.some((entry) =>
 assert.ok(pkg.scripts["test:plugin-package"]);
 assert.ok(pkg.scripts["test:plugin-install"]);
 assert.ok(pkg.scripts["plugin:sync"]);
-assert.equal(pkg.devDependencies?.["chrome-devtools-mcp"], "1.2.0");
+assert.equal(pkg.devDependencies?.["chrome-devtools-mcp"], "^1.17.0");
+assert.doesNotMatch(pkg.scripts["mcp:chrome"], /--experimental-page-id-routing/);
+assert.match(pkg.scripts["mcp:chrome"], /--redactNetworkHeaders/);
 assert.doesNotMatch(codexConfig, /command\s*=\s*"npx"/);
 assert.match(codexConfig, /command\s*=\s*"\.\/node_modules\/\.bin\/chrome-devtools-mcp"/);
 assert.equal(pkg.files?.includes("docs/"), false);

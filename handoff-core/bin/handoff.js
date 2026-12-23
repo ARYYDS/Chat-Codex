@@ -93,11 +93,14 @@ function launchDesktopApp(targetUrl, config) {
 
 async function main() {
   if (command === 'help' || command === '--help') {
-    console.log('handoff config | doctor [--browser] | setup [--detect | --install [all|client]] [--dry-run] | chat --prompt TEXT | sync | index | archive --input FILE | summary | mcp [--help] | gui [--port PORT] [--no-open]\nConfiguration: HANDOFF_CONFIG or C:/GPT-Chat-codex-handoff/runtime.local.json\nProject routing: --project PATH and optional --project-id ID');
+    console.log('handoff config | doctor [--browser] | setup [--detect | --install [all|client]] [--dry-run] | chat --prompt TEXT | sync | index | archive --input FILE | summary | mcp [--help] | gui [--port PORT] [--no-open]\nConfiguration: HANDOFF_CONFIG or local runtime.local.json (falls back to safe in-memory defaults)\nProject routing: --project PATH and optional --project-id ID');
     return;
   }
-  const config = loadConfig();
-  if (command === 'config') { console.log(JSON.stringify({ ...config, resolvedProject: resolveProjectInfo() }, null, 2)); return; }
+  if (command === 'config') {
+    const config = loadConfig();
+    console.log(JSON.stringify({ ...config, resolvedProject: resolveProjectInfo(undefined, undefined, config) }, null, 2));
+    return;
+  }
   if (command === 'setup') {
     const isDryRun = process.argv.includes('--dry-run');
     const isInstall = process.argv.includes('--install');
@@ -144,7 +147,8 @@ async function main() {
     return;
   }
   if (command === 'doctor') {
-    const checks = { codeRoot: fs.existsSync(config.codeRoot), historyRoot: fs.existsSync(config.historyRoot), masterProfilePresent: fs.existsSync(path.join(config.masterProfile, 'Local State')), nodeVersion: process.version, project: resolveProjectInfo() };
+    const config = loadConfig();
+    const checks = { codeRoot: fs.existsSync(config.codeRoot), historyRoot: fs.existsSync(config.historyRoot), masterProfilePresent: fs.existsSync(path.join(config.masterProfile, 'Local State')), nodeVersion: process.version, project: resolveProjectInfo(undefined, undefined, config) };
     if (process.argv.includes('--browser')) {
       checks.browsers = [];
       for (const port of config.cdpPorts) {
@@ -158,10 +162,11 @@ async function main() {
   }
 
   if (command === 'gui') {
+    const config = loadConfig();
     const portArgIdx = process.argv.indexOf('--port');
     const port = (portArgIdx !== -1 && process.argv[portArgIdx + 1] && !process.argv[portArgIdx + 1].startsWith('--'))
       ? parseInt(process.argv[portArgIdx + 1], 10)
-      : (parseInt(process.env.GUI_PORT, 10) || 8765);
+      : (parseInt(process.env.GUI_PORT || process.env.PORT, 10) || 8765);
     const noOpen = process.argv.includes('--no-open');
     const serverPath = path.join(__dirname, '..', 'gui', 'server.js');
 
@@ -182,7 +187,7 @@ async function main() {
     let isAlreadyRunning = false;
     try {
       const ping = await fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(500) });
-      if (ping.ok) isAlreadyRunning = true;
+      if (ping.ok || ping.status === 401) isAlreadyRunning = true;
     } catch {}
 
     if (isAlreadyRunning) {
@@ -197,7 +202,7 @@ async function main() {
     console.log(`[handoff gui] Starting GUI server on port ${port}...`);
     const serverProc = spawn(process.execPath, [serverPath, ...guiArgs], {
       stdio: 'inherit',
-      env: { ...process.env, GUI_PORT: String(port) },
+      env: { ...process.env, GUI_PORT: String(port), PORT: String(port) },
     });
 
     if (!noOpen) {
